@@ -1,0 +1,259 @@
+///$tab Config
+/*
+===============================================================================
+  ADVENTURE WORKS ENTERPRISE ANALYTICS  -  Global configuration
+-------------------------------------------------------------------------------
+  Shared by all three tiers (01_Extract, 02_Transform, 03_Model).
+  Single place to change paths, locale and business parameters.
+
+  Architecture (3-tier QVD layer):
+     0_Source    pipe-delimited CSV exports of AdventureWorksDW
+     1_Extract   Raw_<Table>.qvd      1:1 typed copy of source (no business logic)
+     2_Transform DIM_/FACT_/BRG_*.qvd conformed dimensions, enriched facts, bridges
+     3_Model     Dashboard app        concatenated fact, canonical calendar,
+                                      as-of calendar, expression library, UI
+===============================================================================
+*/
+
+// ---- Locale / interpretation -------------------------------------------------
+SET ThousandSep=',';
+SET DecimalSep='.';
+SET MoneyThousandSep=',';
+SET MoneyDecimalSep='.';
+SET MoneyFormat='$#,##0.00;-$#,##0.00';
+SET TimeFormat='hh:mm:ss';
+SET DateFormat='YYYY-MM-DD';
+SET TimestampFormat='YYYY-MM-DD hh:mm:ss[.fff]';
+SET FirstWeekDay=0;
+SET BrokenWeeks=1;
+SET ReferenceDay=0;
+SET FirstMonthOfYear=1;
+SET CollationLocale='en-US';
+SET CreateSearchIndexOnReload=1;
+SET MonthNames='Jan;Feb;Mar;Apr;May;Jun;Jul;Aug;Sep;Oct;Nov;Dec';
+SET LongMonthNames='January;February;March;April;May;June;July;August;September;October;November;December';
+SET DayNames='Mon;Tue;Wed;Thu;Fri;Sat;Sun';
+SET LongDayNames='Monday;Tuesday;Wednesday;Thursday;Friday;Saturday;Sunday';
+SET NumericalAbbreviation='3:k;6:M;9:B;12:T;-3:m;-6:μ;-9:n;-12:p';
+
+// ---- Data model behaviour -----------------------------------------------------
+SET HidePrefix = '%';          // every %Key field is hidden from end users
+SET Verbatim = 0;              // trim leading/trailing blanks on text fields
+
+// ---- Paths (single folder connection, relative sub-folders) --------------------
+SET vConnection    = 'lib://AW_Data';
+SET vPathSource    = '$(vConnection)/Data/0_Source/';
+SET vPathExtract   = '$(vConnection)/Data/1_Extract/';
+SET vPathTransform = '$(vConnection)/Data/2_Transform/';
+SET vPathConfig    = '$(vConnection)/Scripts/Config/';
+
+// ---- Business parameters -------------------------------------------------------
+SET vFiscalYearStartMonth = 7;     // AdventureWorks fiscal year = Jul..Jun, named by end year
+SET vReportingCurrency    = 'USD'; // all stored amounts are converted to USD
+SET vExtractMode          = 'FULL';// FULL | INCREMENTAL (see 01_Extract)
+SET vEnableSectionAccess  = 0;     // 1 = apply row-level security (see Section Access tab)
+SET vEnvironment          = 'DEV';
+
+// ---- Run metadata --------------------------------------------------------------
+LET vReloadStart = Num(Now(1), '0.0000000000', '.', '');
+LET vLogTimer    = Num(Now(1), '0.0000000000', '.', '');
+
+///$tab SubRoutines
+/*
+===============================================================================
+  Reusable subroutine library  (namespaced  Log.* / Qvd.* / Util.*)
+===============================================================================
+*/
+
+// -----------------------------------------------------------------------------
+// Log.Start  - start a step timer
+// -----------------------------------------------------------------------------
+SUB Log.Start
+    LET vLogTimer = Num(Now(1), '0.0000000000', '.', '');
+END SUB
+
+// -----------------------------------------------------------------------------
+// Log.Table  - append one lineage row (tier, step, table, rows, fields, seconds)
+//              into the in-memory data island [_ReloadLog]
+// -----------------------------------------------------------------------------
+SUB Log.Table(pTier, pStep, pTable)
+    LET _rows   = Alt(NoOfRows('$(pTable)'), 0);
+    LET _fields = Alt(NoOfFields('$(pTable)'), 0);
+    LET _secs   = Round((Now(1) - $(vLogTimer)) * 86400, 0.01);
+    LET _target = If(IsNull(TableNumber('_ReloadLog')), '[_ReloadLog]:', 'Concatenate([_ReloadLog])');
+
+    $(_target)
+    LOAD
+        '$(pTier)'                      AS [Log Tier],
+        '$(pStep)'                      AS [Log Step],
+        '$(pTable)'                     AS [Log Table],
+        $(_rows)                        AS [Log Rows],
+        $(_fields)                      AS [Log Fields],
+        $(_secs)                        AS [Log Seconds],
+        Timestamp(Now(1))               AS [Log Timestamp]
+    AUTOGENERATE 1;
+
+    TRACE >>> [$(pTier)] $(pStep): $(pTable) = $(_rows) rows / $(_fields) fields ($(_secs)s);
+    LET vLogTimer = Num(Now(1), '0.0000000000', '.', '');
+    LET _rows = ; LET _fields = ; LET _secs = ; LET _target = ;
+END SUB
+
+// -----------------------------------------------------------------------------
+// Qvd.StoreAndDrop - log, persist and release a table
+// -----------------------------------------------------------------------------
+SUB Qvd.StoreAndDrop(pTier, pTable, pFolder)
+    CALL Log.Table('$(pTier)', 'Store', '$(pTable)');
+    STORE [$(pTable)] INTO [$(pFolder)$(pTable).qvd] (qvd);
+    DROP TABLE [$(pTable)];
+END SUB
+
+// -----------------------------------------------------------------------------
+// Qvd.Exists - returns vQvdExists = -1 / 0
+// -----------------------------------------------------------------------------
+SUB Qvd.Exists(pPath)
+    LET vQvdExists = If(Len(QvdCreateTime('$(pPath)')) > 0, -1, 0);
+END SUB
+
+// -----------------------------------------------------------------------------
+// Util.RenameHierarchyLevels
+//   Hierarchy() emits level fields named <NodeName>1..N. Rename them to
+//   "<NewPrefix> 1..N" so that the UI shows business-friendly level names.
+// -----------------------------------------------------------------------------
+SUB Util.RenameHierarchyLevels(pTable, pNodeField, pNewPrefix)
+    LET _len = Len('$(pNodeField)');
+    FOR _f = NoOfFields('$(pTable)') TO 1 STEP -1
+        LET _fld = FieldName($(_f), '$(pTable)');
+        LET _sfx = Mid('$(_fld)', $(_len) + 1);
+        IF Left('$(_fld)', $(_len)) = '$(pNodeField)' AND Len('$(_sfx)') > 0 AND IsNum('$(_sfx)') THEN
+            RENAME FIELD [$(_fld)] TO [$(pNewPrefix) $(_sfx)];
+        ENDIF
+    NEXT _f
+    LET _len = ; LET _fld = ; LET _sfx = ; LET _f = ;
+END SUB
+
+// -----------------------------------------------------------------------------
+// Util.DropTablesLike - drop every table whose name matches a wildcard mask
+//   (used to clean up "_" prefixed temp tables in one call)
+// -----------------------------------------------------------------------------
+SUB Util.DropTablesLike(pMask)
+    FOR _t = NoOfTables() - 1 TO 0 STEP -1
+        LET _tn = TableName($(_t));
+        IF WildMatch('$(_tn)', '$(pMask)') THEN
+            DROP TABLE [$(_tn)];
+        ENDIF
+    NEXT _t
+    LET _t = ; LET _tn = ;
+END SUB
+
+///$tab Extract
+/*
+===============================================================================
+  TIER 1 - EXTRACT    (app: AW_01_Extract)
+-------------------------------------------------------------------------------
+  Meta-data driven: one generic loop builds a typed LOAD statement for every
+  source table from Config/SourceSchema.txt (parsed from the vendor DDL).
+    * no hard-coded field lists - add a table by adding rows to the schema file
+    * BLOB columns (Keep = 0) are skipped
+    * SQL types -> Qlik types (dates become true dual dates, '' becomes NULL)
+    * INCREMENTAL mode: insert/update by max date + NOT Exists(PK) for the
+      high-volume transaction tables listed in [tmp_IncrementalControl]
+  Output: Data/1_Extract/Raw_<Table>.qvd
+===============================================================================
+*/
+
+tmp_Schema:
+LOAD
+    Table,
+    Position,
+    FieldName,
+    SqlType,
+    Keep
+FROM [$(vPathConfig)SourceSchema.txt]
+(txt, utf8, embedded labels, delimiter is '|', no quotes)
+WHERE Keep = 1;
+
+// Typed field expression per column, built as text once
+tmp_FieldExpr:
+LOAD
+    Table,
+    Position,
+    If(Match(SqlType, 'date', 'datetime', 'datetime2', 'smalldatetime'),
+        'If(Len(@' & Position & ') > 0, Date(Date#(Left(@' & Position & ', 10), ''YYYY-MM-DD'')))',
+    If(Match(SqlType, 'int', 'smallint', 'tinyint', 'bigint', 'bit', 'money', 'float', 'decimal', 'numeric', 'real'),
+        'If(Len(@' & Position & ') > 0, Num#(@' & Position & '))',
+        'If(Len(@' & Position & ') > 0, Text(@' & Position & '))'
+    )) & ' AS [' & FieldName & ']'          AS FieldExpr
+RESIDENT tmp_Schema;
+
+tmp_TableFieldList:
+LOAD
+    Table                                   AS ExtractTable,
+    Concat(FieldExpr, ',' & Chr(10) & '    ', Position) AS ExtractFieldList
+RESIDENT tmp_FieldExpr
+GROUP BY Table;
+
+DROP TABLES tmp_Schema, tmp_FieldExpr;
+
+// Incremental control: table | date field driving the delta | primary key expression
+// (INLINE enclosed in double quotes because the PK expressions contain brackets)
+tmp_IncrementalControl:
+LOAD * INLINE "
+IncTable|IncDateField|IncPKExpr
+FactInternetSales|OrderDate|[SalesOrderNumber] & '-' & [SalesOrderLineNumber]
+FactResellerSales|OrderDate|[SalesOrderNumber] & '-' & [SalesOrderLineNumber]
+" (delimiter is '|', no quotes);
+
+///$tab Extract Loop
+FOR vTblIdx = 0 TO NoOfRows('tmp_TableFieldList') - 1
+
+    LET vTable     = Peek('ExtractTable',     $(vTblIdx), 'tmp_TableFieldList');
+    LET vFieldList = Peek('ExtractFieldList', $(vTblIdx), 'tmp_TableFieldList');
+    LET vQvd       = '$(vPathExtract)Raw_$(vTable).qvd';
+    LET vIncRow    = FieldIndex('IncTable', '$(vTable)');      // 0 = not incremental
+    CALL Qvd.Exists('$(vQvd)');
+    CALL Log.Start;
+
+    IF '$(vExtractMode)' = 'INCREMENTAL' AND $(vIncRow) > 0 AND $(vQvdExists) THEN
+
+        LET vIncDate = Peek('IncDateField', $(vIncRow) - 1, 'tmp_IncrementalControl');
+        LET vIncPK   = Peek('IncPKExpr',    $(vIncRow) - 1, 'tmp_IncrementalControl');
+
+        tmp_MaxDate:
+        LOAD Max([$(vIncDate)]) AS MaxDate FROM [$(vQvd)] (qvd);
+        LET vMaxDate = Num(Peek('MaxDate', 0, 'tmp_MaxDate'));
+        DROP TABLE tmp_MaxDate;
+
+        // 1) delta (re-read last day to catch late arriving rows)
+        [Raw_$(vTable)]:
+        LOAD *, $(vIncPK) AS [_PK]
+        WHERE [$(vIncDate)] >= $(vMaxDate);
+        LOAD
+            $(vFieldList)
+        FROM [$(vPathSource)$(vTable).csv]
+        (txt, utf8, no labels, delimiter is '|', no quotes);
+
+        // 2) history not superseded by the delta
+        Concatenate([Raw_$(vTable)])
+        LOAD * FROM [$(vQvd)] (qvd)
+        WHERE NOT Exists([_PK], $(vIncPK));
+
+        DROP FIELD [_PK] FROM [Raw_$(vTable)];
+
+    ELSE
+
+        [Raw_$(vTable)]:
+        LOAD
+            $(vFieldList)
+        FROM [$(vPathSource)$(vTable).csv]
+        (txt, utf8, no labels, delimiter is '|', no quotes);
+
+    ENDIF
+
+    CALL Qvd.StoreAndDrop('Extract', 'Raw_$(vTable)', '$(vPathExtract)');
+
+NEXT vTblIdx
+
+DROP TABLES tmp_TableFieldList, tmp_IncrementalControl;
+
+STORE [_ReloadLog] INTO [$(vPathExtract)_ReloadLog_Extract.qvd] (qvd);
+LET vTable = ; LET vFieldList = ; LET vQvd = ; LET vIncRow = ; LET vIncDate = ; LET vIncPK = ; LET vMaxDate = ; LET vTblIdx = ;

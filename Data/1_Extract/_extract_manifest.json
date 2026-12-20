@@ -1,0 +1,237 @@
+{
+  "generated_utc": "2026-11-21T14:43:39+00:00",
+  "source": "microsoft/sql-server-samples AdventureWorksDW",
+  "tables": [
+    {
+      "table": "DimAccount",
+      "qvd": "Raw_DimAccount.qvd",
+      "rows": 99,
+      "fields": 10,
+      "bytes": 10563,
+      "dropped_blob_fields": [],
+      "seconds": 0.05
+    },
+    {
+      "table": "DimCurrency",
+      "qvd": "Raw_DimCurrency.qvd",
+      "rows": 105,
+      "fields": 3,
+      "bytes": 5331,
+      "dropped_blob_fields": [],
+      "seconds": 0.02
+    },
+    {
+      "table": "DimCustomer",
+      "qvd": "Raw_DimCustomer.qvd",
+      "rows": 18484,
+      "fields": 29,
+      "bytes": 1808323,
+      "dropped_blob_fields": [],
+      "seconds": 1.43
+    },
+    {
+      "table": "DimDate",
+      "qvd": "Raw_DimDate.qvd",
+      "rows": 3652,
+      "fields": 19,
+      "bytes": 132108,
+      "dropped_blob_fields": [],
+      "seconds": 0.22
+    },
+    {
+      "table": "DimDepartmentGroup",
+      "qvd": "Raw_DimDepartmentGroup.qvd",
+      "rows": 7,
+      "fields": 3,
+      "bytes": 2693,
+      "dropped_blob_fields": [],
+      "seconds": 0.02
+    },
+    {
+      "table": "DimEmployee",
+      "qvd": "Raw_DimEmployee.qvd",
+      "rows": 296,
+      "fields": 30,
+      "bytes": 74921,
+      "dropped_blob_fields": [
+        "EmployeePhoto"
+      ],
+      "seconds": 0.12
+    },
+    {
+      "table": "DimGeography",
+      "qvd": "Raw_DimGeography.qvd",
+      "rows": 655,
+      "fields": 11,
+      "bytes": 37698,
+      "dropped_blob_fields": [],
+      "seconds": 0.05
+    },
+    {
+      "table": "DimOrganization",
+      "qvd": "Raw_DimOrganization.qvd",
+      "rows": 14,
+      "fields": 5,
+      "bytes": 4115,
+      "dropped_blob_fields": [],
+      "seconds": 0.02
+    },
+    {
+      "table": "DimProduct",
+      "qvd": "Raw_DimProduct.qvd",
+      "rows": 606,
+      "fields": 35,
+      "bytes": 193185,
+      "dropped_blob_fields": [
+        "LargePhoto"
+      ],
+      "seconds": 0.15
+    },
+    {
+      "table": "DimProductCategory",
+      "qvd": "Raw_DimProductCategory.qvd",
+      "rows": 4,
+      "fields": 5,
+      "bytes": 3869,
+      "dropped_blob_fields": [],
+      "seconds": 0.03
+    },
+    {
+      "table": "DimProductSubcategory",
+      "qvd": "Raw_DimProductSubcategory.qvd",
+      "rows": 37,
+      "fields": 6,
+      "bytes": 6227,
+      "dropped_blob_fields": [],
+      "seconds": 0.03
+    },
+    {
+      "table": "DimPromotion",
+      "qvd": "Raw_DimPromotion.qvd",
+      "rows": 16,
+      "fields": 16,
+      "bytes": 12975,
+      "dropped_blob_fields": [],
+      "seconds": 0.03
+    },
+    {
+      "table": "DimReseller",
+      "qvd": "Raw_DimReseller.qvd",
+      "rows": 701,
+      "fields": 20,
+      "bytes": 77648,
+      "dropped_blob_fields": [],
+      "seconds": 0.07
+    },
+    {
+      "table": "DimSalesReason",
+      "qvd": "Raw_DimSalesReason.qvd",
+      "rows": 10,
+      "fields": 4,
+      "bytes": 3385,
+      "dropped_blob_fields": [],
+      "seconds": 0.02
+    },
+    {
+      "table": "DimSalesTerritory",
+      "qvd": "Raw_DimSalesTerritory.qvd",
+      "rows": 11,
+      "fields": 5,
+      "bytes": 4079,
+      "dropped_blob_fields": [
+        "SalesTerritoryImage"
+      ],
+      "seconds": 0.03
+    },
+    {
+      "table": "DimScenario",
+      "qvd": "Raw_DimScenario.qvd",
+      "rows": 3,
+      "fields": 2,
+      "bytes": 1906,
+      "dropped_blob_fields": [],
+      "seconds": 0.02
+    },
+    {
+      "table": "FactCallCenter",
+      "qvd": "Raw_FactCallCenter.qvd",
+      "rows": 120,
+      "fields": 14,
+      "bytes": 13710,
+      "dropped_blob_fields": [],
+      "seconds": 0.03
+    },
+    {
+      "table": "FactCurrencyRate",
+      "qvd": "Raw_FactCurrencyRate.qvd",
+      "rows": 14264,
+      "fields": 5,
+      "bytes": 248152,
+      "dropped_blob_fields": [],
+      "seconds": 0.33
+    },
+    {
+      "table": "FactFinance",
+      "qvd": "Raw_FactFinance.qvd",
+      "rows": 39409,
+      "fields": 8,
+      "bytes": 636971,
+      "dropped_blob_fields": [],
+      "seconds": 1.03
+    },
+    {
+      "table": "FactInternetSales",
+      "qvd": "Raw_FactInternetSales.qvd",
+      "rows": 60398,
+      "fields": 26,
+      "bytes": 1700505,
+      "dropped_blob_fields": [],
+      "seconds": 5.65
+    },
+    {
+      "table": "FactInternetSalesReason",
+      "qvd": "Raw_FactInternetSalesReason.qvd",
+      "rows": 64515,
+      "fields": 3,
+      "bytes": 403241,
+      "dropped_blob_fields": [],
+      "seconds": 0.68
+    },
+    {
+      "table": "FactProductInventory",
+      "qvd": "Raw_FactProductInventory.qvd",
+      "rows": 776286,
+      "fields": 7,
+      "bytes": 8606213,
+      "dropped_blob_fields": [],
+      "seconds": 17.62
+    },
+    {
+      "table": "FactResellerSales",
+      "qvd": "Raw_FactResellerSales.qvd",
+      "rows": 60855,
+      "fields": 27,
+      "bytes": 1821256,
+      "dropped_blob_fields": [],
+      "seconds": 5.06
+    },
+    {
+      "table": "FactSalesQuota",
+      "qvd": "Raw_FactSalesQuota.qvd",
+      "rows": 163,
+      "fields": 7,
+      "bytes": 8309,
+      "dropped_blob_fields": [],
+      "seconds": 0.04
+    },
+    {
+      "table": "FactSurveyResponse",
+      "qvd": "Raw_FactSurveyResponse.qvd",
+      "rows": 2727,
+      "fields": 8,
+      "bytes": 45470,
+      "dropped_blob_fields": [],
+      "seconds": 0.08
+    }
+  ]
+}

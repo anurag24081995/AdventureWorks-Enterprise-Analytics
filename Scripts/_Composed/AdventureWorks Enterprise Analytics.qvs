@@ -1,0 +1,464 @@
+///$tab Main
+/*
+===============================================================================
+  TIER 3 - MODEL / PRESENTATION    (app: AdventureWorks Enterprise Analytics)
+-------------------------------------------------------------------------------
+  Data model: "Concatenated Link Fact" star schema
+
+                  DIM_Product   DIM_Customer   DIM_Reseller   DIM_Employee--BRG_EmployeeRollup
+                          \         |              |            /
+   DIM_Promotion ---------- [ Fact ]  (8 fact types, one table) ------- DIM_Organization
+   DIM_Currency  ----------/   |   |   \                         \----- DIM_DepartmentGroup
+   DIM_SalesTerritory -----    |   |    \-- BRG_SalesReason        \--- DIM_Scenario
+                               |   |                                \-- DIM_Account--BRG_AccountRollup
+                       DateBridge  (Transaction / Ship / Due)
+                               |
+                       MasterCalendar -- AsOfCalendar (rolling periods)
+
+  Fact types (FactType): Internet Sales | Reseller Sales | Sales Quota | Inventory
+                         Finance | Call Center | Survey | FX Rate
+
+  Why a concatenated fact instead of a link table?
+    * facts share most dimensions but at different grains -> link table would
+      need a composite key per grain combination and grows with every fact
+    * one fact table = no synthetic keys, no loops, single association path,
+      fastest calculation engine performance; FactType drives set analysis
+  Why a canonical date bridge?
+    * sales have three dates (order / ship / due) -> one calendar, DateType
+      chooses the role in set analysis ($(vSetTxn) / $(vSetShip))
+===============================================================================
+*/
+SET vTier = 'Model';
+
+///$tab Config
+/*
+===============================================================================
+  ADVENTURE WORKS ENTERPRISE ANALYTICS  -  Global configuration
+-------------------------------------------------------------------------------
+  Shared by all three tiers (01_Extract, 02_Transform, 03_Model).
+  Single place to change paths, locale and business parameters.
+
+  Architecture (3-tier QVD layer):
+     0_Source    pipe-delimited CSV exports of AdventureWorksDW
+     1_Extract   Raw_<Table>.qvd      1:1 typed copy of source (no business logic)
+     2_Transform DIM_/FACT_/BRG_*.qvd conformed dimensions, enriched facts, bridges
+     3_Model     Dashboard app        concatenated fact, canonical calendar,
+                                      as-of calendar, expression library, UI
+===============================================================================
+*/
+
+// ---- Locale / interpretation -------------------------------------------------
+SET ThousandSep=',';
+SET DecimalSep='.';
+SET MoneyThousandSep=',';
+SET MoneyDecimalSep='.';
+SET MoneyFormat='$#,##0.00;-$#,##0.00';
+SET TimeFormat='hh:mm:ss';
+SET DateFormat='YYYY-MM-DD';
+SET TimestampFormat='YYYY-MM-DD hh:mm:ss[.fff]';
+SET FirstWeekDay=0;
+SET BrokenWeeks=1;
+SET ReferenceDay=0;
+SET FirstMonthOfYear=1;
+SET CollationLocale='en-US';
+SET CreateSearchIndexOnReload=1;
+SET MonthNames='Jan;Feb;Mar;Apr;May;Jun;Jul;Aug;Sep;Oct;Nov;Dec';
+SET LongMonthNames='January;February;March;April;May;June;July;August;September;October;November;December';
+SET DayNames='Mon;Tue;Wed;Thu;Fri;Sat;Sun';
+SET LongDayNames='Monday;Tuesday;Wednesday;Thursday;Friday;Saturday;Sunday';
+SET NumericalAbbreviation='3:k;6:M;9:B;12:T;-3:m;-6:μ;-9:n;-12:p';
+
+// ---- Data model behaviour -----------------------------------------------------
+SET HidePrefix = '%';          // every %Key field is hidden from end users
+SET Verbatim = 0;              // trim leading/trailing blanks on text fields
+
+// ---- Paths (single folder connection, relative sub-folders) --------------------
+SET vConnection    = 'lib://AW_Data';
+SET vPathSource    = '$(vConnection)/Data/0_Source/';
+SET vPathExtract   = '$(vConnection)/Data/1_Extract/';
+SET vPathTransform = '$(vConnection)/Data/2_Transform/';
+SET vPathConfig    = '$(vConnection)/Scripts/Config/';
+
+// ---- Business parameters -------------------------------------------------------
+SET vFiscalYearStartMonth = 7;     // AdventureWorks fiscal year = Jul..Jun, named by end year
+SET vReportingCurrency    = 'USD'; // all stored amounts are converted to USD
+SET vExtractMode          = 'FULL';// FULL | INCREMENTAL (see 01_Extract)
+SET vEnableSectionAccess  = 0;     // 1 = apply row-level security (see Section Access tab)
+SET vEnvironment          = 'DEV';
+
+// ---- Run metadata --------------------------------------------------------------
+LET vReloadStart = Num(Now(1), '0.0000000000', '.', '');
+LET vLogTimer    = Num(Now(1), '0.0000000000', '.', '');
+
+///$tab SubRoutines
+/*
+===============================================================================
+  Reusable subroutine library  (namespaced  Log.* / Qvd.* / Util.*)
+===============================================================================
+*/
+
+// -----------------------------------------------------------------------------
+// Log.Start  - start a step timer
+// -----------------------------------------------------------------------------
+SUB Log.Start
+    LET vLogTimer = Num(Now(1), '0.0000000000', '.', '');
+END SUB
+
+// -----------------------------------------------------------------------------
+// Log.Table  - append one lineage row (tier, step, table, rows, fields, seconds)
+//              into the in-memory data island [_ReloadLog]
+// -----------------------------------------------------------------------------
+SUB Log.Table(pTier, pStep, pTable)
+    LET _rows   = Alt(NoOfRows('$(pTable)'), 0);
+    LET _fields = Alt(NoOfFields('$(pTable)'), 0);
+    LET _secs   = Round((Now(1) - $(vLogTimer)) * 86400, 0.01);
+    LET _target = If(IsNull(TableNumber('_ReloadLog')), '[_ReloadLog]:', 'Concatenate([_ReloadLog])');
+
+    $(_target)
+    LOAD
+        '$(pTier)'                      AS [Log Tier],
+        '$(pStep)'                      AS [Log Step],
+        '$(pTable)'                     AS [Log Table],
+        $(_rows)                        AS [Log Rows],
+        $(_fields)                      AS [Log Fields],
+        $(_secs)                        AS [Log Seconds],
+        Timestamp(Now(1))               AS [Log Timestamp]
+    AUTOGENERATE 1;
+
+    TRACE >>> [$(pTier)] $(pStep): $(pTable) = $(_rows) rows / $(_fields) fields ($(_secs)s);
+    LET vLogTimer = Num(Now(1), '0.0000000000', '.', '');
+    LET _rows = ; LET _fields = ; LET _secs = ; LET _target = ;
+END SUB
+
+// -----------------------------------------------------------------------------
+// Qvd.StoreAndDrop - log, persist and release a table
+// -----------------------------------------------------------------------------
+SUB Qvd.StoreAndDrop(pTier, pTable, pFolder)
+    CALL Log.Table('$(pTier)', 'Store', '$(pTable)');
+    STORE [$(pTable)] INTO [$(pFolder)$(pTable).qvd] (qvd);
+    DROP TABLE [$(pTable)];
+END SUB
+
+// -----------------------------------------------------------------------------
+// Qvd.Exists - returns vQvdExists = -1 / 0
+// -----------------------------------------------------------------------------
+SUB Qvd.Exists(pPath)
+    LET vQvdExists = If(Len(QvdCreateTime('$(pPath)')) > 0, -1, 0);
+END SUB
+
+// -----------------------------------------------------------------------------
+// Util.RenameHierarchyLevels
+//   Hierarchy() emits level fields named <NodeName>1..N. Rename them to
+//   "<NewPrefix> 1..N" so that the UI shows business-friendly level names.
+// -----------------------------------------------------------------------------
+SUB Util.RenameHierarchyLevels(pTable, pNodeField, pNewPrefix)
+    LET _len = Len('$(pNodeField)');
+    FOR _f = NoOfFields('$(pTable)') TO 1 STEP -1
+        LET _fld = FieldName($(_f), '$(pTable)');
+        LET _sfx = Mid('$(_fld)', $(_len) + 1);
+        IF Left('$(_fld)', $(_len)) = '$(pNodeField)' AND Len('$(_sfx)') > 0 AND IsNum('$(_sfx)') THEN
+            RENAME FIELD [$(_fld)] TO [$(pNewPrefix) $(_sfx)];
+        ENDIF
+    NEXT _f
+    LET _len = ; LET _fld = ; LET _sfx = ; LET _f = ;
+END SUB
+
+// -----------------------------------------------------------------------------
+// Util.DropTablesLike - drop every table whose name matches a wildcard mask
+//   (used to clean up "_" prefixed temp tables in one call)
+// -----------------------------------------------------------------------------
+SUB Util.DropTablesLike(pMask)
+    FOR _t = NoOfTables() - 1 TO 0 STEP -1
+        LET _tn = TableName($(_t));
+        IF WildMatch('$(_tn)', '$(pMask)') THEN
+            DROP TABLE [$(_tn)];
+        ENDIF
+    NEXT _t
+    LET _t = ; LET _tn = ;
+END SUB
+
+///$tab Link Fact
+/*
+  All eight transform fact QVDs are concatenated into ONE table.
+  Every load is a pure "LOAD * FROM qvd" -> stays QVD-optimised.
+*/
+CALL Log.Start;
+
+Fact:
+LOAD * FROM [$(vPathTransform)FACT_InternetSales.qvd] (qvd);
+
+FOR EACH vFactQvd IN 'FACT_ResellerSales', 'FACT_SalesQuota', 'FACT_Inventory', 'FACT_Finance', 'FACT_CallCenter', 'FACT_Survey', 'FACT_FXRate'
+    Concatenate(Fact)
+    LOAD * FROM [$(vPathTransform)$(vFactQvd).qvd] (qvd);
+NEXT vFactQvd
+LET vFactQvd = ;
+
+CALL Log.Table('$(vTier)', 'Concatenate', 'Fact');
+
+///$tab Canonical Date
+/*
+  Data anchor ("today" of the data set) = month-end of the LAST month in which
+  BOTH sales channels report.  Internet sales run two months longer than
+  reseller sales; anchoring on the common month keeps YTD / R12 KPIs fair.
+*/
+tmp_ChannelMax:
+LOAD
+    FactType,
+    Max(_TxnDate)                         AS ChannelMaxDate
+RESIDENT Fact
+WHERE Match(FactType, 'Internet Sales', 'Reseller Sales')
+GROUP BY FactType;
+
+tmp_Anchor:
+LOAD Min(ChannelMaxDate)                  AS AnchorDate
+RESIDENT tmp_ChannelMax;
+
+LET vAnchorDate = Floor(MonthEnd(Peek('AnchorDate', 0, 'tmp_Anchor')));
+DROP TABLES tmp_ChannelMax, tmp_Anchor;
+TRACE >>> Data anchor date = $(vAnchorDate);
+
+// ---- Date bridge: one row per (fact row, date role) -----------------------------------
+CALL Log.Start;
+
+DateBridge:
+LOAD
+    %FactKey,
+    Floor(_TxnDate)                       AS %DateKey,
+    'Transaction'                         AS DateType
+RESIDENT Fact;
+
+Concatenate(DateBridge)
+LOAD
+    %FactKey,
+    Floor([Ship Date])                    AS %DateKey,
+    'Ship'                                AS DateType
+RESIDENT Fact
+WHERE Len([Ship Date]) > 0;
+
+Concatenate(DateBridge)
+LOAD
+    %FactKey,
+    Floor([Due Date])                     AS %DateKey,
+    'Due'                                 AS DateType
+RESIDENT Fact
+WHERE Len([Due Date]) > 0;
+
+DROP FIELD _TxnDate FROM Fact;
+CALL Log.Table('$(vTier)', 'Build', 'DateBridge');
+
+///$tab Dimensions
+/*
+  Conformed dimensions & bridges - all optimised QVD loads.
+*/
+FOR EACH vDimQvd IN 'DIM_Product', 'DIM_Customer', 'DIM_Reseller', 'DIM_Employee', 'BRG_EmployeeRollup', 'DIM_Promotion', 'DIM_Currency', 'DIM_SalesTerritory', 'DIM_Organization', 'DIM_DepartmentGroup', 'DIM_Scenario', 'DIM_Account', 'BRG_AccountRollup', 'BRG_SalesReason'
+    CALL Log.Start;
+    [$(vDimQvd)]:
+    LOAD * FROM [$(vPathTransform)$(vDimQvd).qvd] (qvd);
+    CALL Log.Table('$(vTier)', 'Load', '$(vDimQvd)');
+NEXT vDimQvd
+LET vDimQvd = ;
+
+// Integer surrogate keys for the string keys (memory + association speed)
+AUTONUMBER %FactKey, %SalesLineKey;
+
+///$tab Master Calendar
+/*
+  Gregorian + fiscal (Jul-Jun) calendar over the full fact date range,
+  generated with the FieldValue() technique (reads the symbol table, not the
+  fact rows).  Relative-period flags are anchored on $(vAnchorDate).
+*/
+CALL Log.Start;
+
+tmp_CalRange:
+LOAD
+    Min(FieldValue('%DateKey', RecNo()))  AS MinDate,
+    Max(FieldValue('%DateKey', RecNo()))  AS MaxDate
+AUTOGENERATE FieldValueCount('%DateKey');
+
+LET vCalMin = Floor(YearStart(Peek('MinDate', 0, 'tmp_CalRange')));
+LET vCalMax = Floor(YearEnd(Peek('MaxDate', 0, 'tmp_CalRange')));
+DROP TABLE tmp_CalRange;
+
+MasterCalendar:
+LOAD
+    %DateKey,
+    Date(%DateKey)                                                          AS [Date],
+    Year(%DateKey)                                                          AS [Year],
+    Dual('Q' & Ceil(Month(%DateKey) / 3), Ceil(Month(%DateKey) / 3))        AS [Quarter],
+    Month(%DateKey)                                                         AS [Month],
+    Dual(Year(%DateKey) & '-Q' & Ceil(Month(%DateKey) / 3),
+         Year(%DateKey) * 10 + Ceil(Month(%DateKey) / 3))                   AS [Year-Quarter],
+    Date(MonthStart(%DateKey), 'YYYY-MMM')                                  AS [Year-Month],
+    Year(%DateKey) * 12 + Month(%DateKey) - 1                               AS MonthSeq,
+    Week(%DateKey)                                                          AS [Week],
+    Dual(WeekYear(%DateKey) & '-W' & Num(Week(%DateKey), '00'),
+         WeekYear(%DateKey) * 100 + Week(%DateKey))                         AS [Year-Week],
+    WeekDay(%DateKey)                                                       AS [Weekday],
+    Day(%DateKey)                                                           AS [Day],
+    If(WeekDay(%DateKey) >= 5, 'Weekend', 'Weekday')                        AS [Day Type],
+
+    // ---- fiscal (named by the calendar year in which it ends) ----
+    Dual('FY' & Year(AddMonths(%DateKey, 13 - $(vFiscalYearStartMonth))),
+         Year(AddMonths(%DateKey, 13 - $(vFiscalYearStartMonth))))          AS [Fiscal Year],
+    Dual('FQ' & Ceil((Mod(Month(%DateKey) - $(vFiscalYearStartMonth) + 12, 12) + 1) / 3),
+         Ceil((Mod(Month(%DateKey) - $(vFiscalYearStartMonth) + 12, 12) + 1) / 3)) AS [Fiscal Quarter],
+    Dual('FY' & Year(AddMonths(%DateKey, 13 - $(vFiscalYearStartMonth))) & '-FQ'
+              & Ceil((Mod(Month(%DateKey) - $(vFiscalYearStartMonth) + 12, 12) + 1) / 3),
+         Year(AddMonths(%DateKey, 13 - $(vFiscalYearStartMonth))) * 10
+              + Ceil((Mod(Month(%DateKey) - $(vFiscalYearStartMonth) + 12, 12) + 1) / 3)) AS [Fiscal Year-Quarter],
+    Mod(Month(%DateKey) - $(vFiscalYearStartMonth) + 12, 12) + 1            AS [Fiscal Month No],
+
+    // ---- relative-period flags (hidden, used by set analysis) ----
+    -InYearToDate(%DateKey, $(vAnchorDate), 0)                              AS [%CYTD],
+    -InYearToDate(%DateKey, $(vAnchorDate), -1)                             AS [%PYTD],
+    -InYearToDate(%DateKey, $(vAnchorDate), 0, $(vFiscalYearStartMonth))    AS [%FYTD],
+    -InYearToDate(%DateKey, $(vAnchorDate), -1, $(vFiscalYearStartMonth))   AS [%PFYTD],
+    If(%DateKey >  AddMonths($(vAnchorDate), -12) AND %DateKey <= $(vAnchorDate), 1, 0) AS [%R12],
+    If(%DateKey >  AddMonths($(vAnchorDate), -24) AND %DateKey <= AddMonths($(vAnchorDate), -12), 1, 0) AS [%PR12],
+    If(%DateKey <= $(vAnchorDate), 1, 0)                                    AS [%UpToAnchor],
+    (Year($(vAnchorDate)) * 12 + Month($(vAnchorDate)))
+        - (Year(%DateKey) * 12 + Month(%DateKey))                           AS [Months Ago]
+;
+LOAD
+    $(vCalMin) + IterNo() - 1                                               AS %DateKey
+AUTOGENERATE 1
+WHILE $(vCalMin) + IterNo() - 1 <= $(vCalMax);
+
+CALL Log.Table('$(vTier)', 'Build', 'MasterCalendar');
+
+///$tab As-Of Calendar
+/*
+  As-Of table: every month is linked to itself and the 23 months before it.
+  Select / chart by [As-Of Month] and filter [As-Of Months Ago] to get true
+  rolling-12 (and prior rolling-12) trends with a single expression.
+*/
+CALL Log.Start;
+
+tmp_AsOf:
+LOAD DISTINCT MonthSeq AS AsOfSeq RESIDENT MasterCalendar;
+JOIN (tmp_AsOf)
+LOAD DISTINCT MonthSeq AS RefSeq  RESIDENT MasterCalendar;      // cartesian
+
+AsOfCalendar:
+LOAD
+    RefSeq                                                                  AS MonthSeq,
+    Date(MakeDate(Div(AsOfSeq, 12), Mod(AsOfSeq, 12) + 1), 'YYYY-MMM')      AS [As-Of Month],
+    AsOfSeq - RefSeq                                                        AS [As-Of Months Ago]
+RESIDENT tmp_AsOf
+WHERE AsOfSeq - RefSeq >= 0 AND AsOfSeq - RefSeq <= 23;
+
+DROP TABLE tmp_AsOf;
+CALL Log.Table('$(vTier)', 'Build', 'AsOfCalendar');
+LET vCalMin = ; LET vCalMax = ;
+
+///$tab Expression Library
+/*
+  Single source of truth for every KPI:  Config/ExpressionLibrary.txt
+    Type = set      -> set-analysis modifier variable        (vSet*)
+    Type = color    -> colour variable                       (vColor*)
+    Type = measure  -> full expression variable (vE_*); the app builder also
+                       publishes each one as a governed MASTER MEASURE that
+                       references the variable, so the logic lives in ONE place.
+  Values are assigned with Peek() so "$(...)" inside the definitions is kept
+  literally (expanded at chart-calculation time, not at reload time).
+*/
+tmp_ExprLib:
+LOAD
+    Name,
+    Type,
+    Expression
+FROM [$(vPathConfig)ExpressionLibrary.txt]
+(txt, utf8, embedded labels, delimiter is '|', no quotes);
+
+FOR vExprIdx = 0 TO NoOfRows('tmp_ExprLib') - 1
+    LET vExprName = Peek('Name', $(vExprIdx), 'tmp_ExprLib');
+    LET $(vExprName) = Peek('Expression', $(vExprIdx), 'tmp_ExprLib');
+NEXT vExprIdx
+
+LET vExprCount = NoOfRows('tmp_ExprLib');
+DROP TABLE tmp_ExprLib;
+LET vExprIdx = ; LET vExprName = ;
+TRACE >>> Expression library: $(vExprCount) variables published;
+
+// Display helpers
+LET vAnchorDateText = Date($(vAnchorDate), 'DD MMM YYYY');
+SET vLastReload = =Timestamp(ReloadTime(), 'DD MMM YYYY hh:mm');
+
+///$tab Section Access
+/*
+  Row-level security by sales-territory group (switch: vEnableSectionAccess).
+  The reduction field TERRITORY_GROUP lives on DIM_SalesTerritory.
+  Facts without a territory (Finance, Inventory, Call Center, FX) are only
+  visible to users whose TERRITORY_GROUP row is '*' (strict reduction).
+  Replace the USERID values with your directory accounts before enabling.
+*/
+IF $(vEnableSectionAccess) = 1 THEN
+
+    LEFT JOIN (DIM_SalesTerritory)
+    LOAD DISTINCT
+        [Territory Group],
+        Upper([Territory Group])          AS TERRITORY_GROUP
+    RESIDENT DIM_SalesTerritory;
+
+    Section Access;
+    LOAD * INLINE [
+    ACCESS, USERID, TERRITORY_GROUP
+    ADMIN, INTERNAL\SA_SCHEDULER, *
+    ADMIN, DOMAIN\QLIK_ADMIN, *
+    USER, DOMAIN\SALES_EUROPE, EUROPE
+    USER, DOMAIN\SALES_NA, NORTH AMERICA
+    USER, DOMAIN\SALES_PACIFIC, PACIFIC
+    ];
+    Section Application;
+
+ENDIF
+
+///$tab Governance & Lineage
+/*
+  * Reload lineage of all three tiers in one data island (_ReloadLog)
+  * Field comments + tags from Config/DataDictionary.txt (shown in the
+    data model viewer and the asset panel)
+  * Table comments
+*/
+FOR EACH vLogQvd IN '$(vPathExtract)_ReloadLog_Extract.qvd', '$(vPathTransform)_ReloadLog_Transform.qvd'
+    CALL Qvd.Exists('$(vLogQvd)');
+    IF $(vQvdExists) THEN
+        Concatenate([_ReloadLog])
+        LOAD * FROM [$(vLogQvd)] (qvd);
+    ENDIF
+NEXT vLogQvd
+LET vLogQvd = ;
+
+tmp_DataDictionary:
+LOAD
+    Field,
+    Comment,
+    Tags
+FROM [$(vPathConfig)DataDictionary.txt]
+(txt, utf8, embedded labels, delimiter is '|', no quotes);
+
+Map_FieldComment:
+MAPPING LOAD Field, Comment RESIDENT tmp_DataDictionary;
+Map_FieldTag:
+MAPPING LOAD Field, Tags RESIDENT tmp_DataDictionary WHERE Len(Tags) > 0;
+DROP TABLE tmp_DataDictionary;
+
+COMMENT FIELDS USING Map_FieldComment;
+TAG FIELDS USING Map_FieldTag;
+
+COMMENT TABLE Fact               WITH 'Concatenated link fact - 8 business processes, discriminated by FactType';
+COMMENT TABLE DateBridge         WITH 'Canonical date bridge: one row per fact row and date role (Transaction / Ship / Due)';
+COMMENT TABLE MasterCalendar     WITH 'Gregorian + fiscal (Jul-Jun) calendar with anchor-based relative flags';
+COMMENT TABLE AsOfCalendar       WITH 'As-of table for rolling 12 / prior rolling 12 analysis';
+COMMENT TABLE BRG_AccountRollup  WITH 'Leaf account -> every ancestor, with signed roll-up (unary operators)';
+COMMENT TABLE BRG_EmployeeRollup WITH 'Employee -> every manager above (team roll-up)';
+COMMENT TABLE BRG_SalesReason    WITH 'Many-to-many bridge: internet order line -> sales reasons';
+COMMENT TABLE [_ReloadLog]       WITH 'Reload lineage of Extract / Transform / Model tiers';
+
+///$tab Exit
+CALL Log.Start;
+CALL Log.Table('$(vTier)', 'Final', 'Fact');
+
+LET vElapsed = Round((Now(1) - $(vReloadStart)) * 86400);
+TRACE >>> Model reload completed in $(vElapsed) s - fact rows: $(=NoOfRows('Fact'));
+LET vElapsed = ; LET vQvdExists = ; LET vTier = ;
