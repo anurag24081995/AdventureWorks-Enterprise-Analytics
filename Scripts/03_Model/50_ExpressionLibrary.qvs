@@ -1,0 +1,32 @@
+///$tab Expression Library
+/*
+  Single source of truth for every KPI:  Config/ExpressionLibrary.txt
+    Type = set      -> set-analysis modifier variable        (vSet*)
+    Type = color    -> colour variable                       (vColor*)
+    Type = measure  -> full expression variable (vE_*); the app builder also
+                       publishes each one as a governed MASTER MEASURE that
+                       references the variable, so the logic lives in ONE place.
+  Values are assigned with Peek() so "$(...)" inside the definitions is kept
+  literally (expanded at chart-calculation time, not at reload time).
+*/
+tmp_ExprLib:
+LOAD
+    Name,
+    Type,
+    Expression
+FROM [$(vPathConfig)ExpressionLibrary.txt]
+(txt, utf8, embedded labels, delimiter is '|', no quotes);
+
+FOR vExprIdx = 0 TO NoOfRows('tmp_ExprLib') - 1
+    LET vExprName = Peek('Name', $(vExprIdx), 'tmp_ExprLib');
+    LET $(vExprName) = Peek('Expression', $(vExprIdx), 'tmp_ExprLib');
+NEXT vExprIdx
+
+LET vExprCount = NoOfRows('tmp_ExprLib');
+DROP TABLE tmp_ExprLib;
+LET vExprIdx = ; LET vExprName = ;
+TRACE >>> Expression library: $(vExprCount) variables published;
+
+// Display helpers
+LET vAnchorDateText = Date($(vAnchorDate), 'DD MMM YYYY');
+SET vLastReload = =Timestamp(ReloadTime(), 'DD MMM YYYY hh:mm');

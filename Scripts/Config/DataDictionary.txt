@@ -1,0 +1,41 @@
+Field|Comment|Tags
+FactType|Business process of the fact row (Internet Sales, Reseller Sales, Sales Quota, Inventory, Finance, Call Center, Survey, FX Rate)|$discriminator
+DateType|Role of the date in the canonical calendar (Transaction, Ship, Due)|$discriminator
+Sales Channel|Internet or Reseller|$dimension
+Sales Order Number|Sales order identifier (order header)|$identifier
+Sales Amount|Net sales in USD after discount, before tax and freight|$measure
+Gross Sales Amount|Extended amount at unit price before discount (USD)|$measure
+Discount Amount|Price discount granted (USD)|$measure
+Product Cost|Standard cost of goods sold (USD)|$measure
+Gross Profit|Sales Amount - Product Cost (USD)|$measure
+Sales Amount (Txn Currency)|Sales converted to the transaction currency with the daily average FX rate|$measure
+Days To Ship|Calendar days from order date to ship date|$measure
+Late Shipment Flag|1 when ship date is after due date|$flag
+Order Value Band|Order total band (IntervalMatch on order value)|$dimension
+New vs Returning|New = first ever order of the customer / reseller|$dimension
+Cohort Month|Month of the first order of the customer / reseller|$dimension
+Months Since First Order|Months between the order and the cohort month|$dimension
+Sales Quota Amount|Quarterly sales quota per sales rep (USD)|$measure
+Units On Hand|Closing units at month end (semi-additive - never sum across months)|$semiadditive
+Inventory Value|Units On Hand x closing unit cost at month end (semi-additive)|$semiadditive
+Units In|Units received during the month|$measure
+Units Out|Units issued during the month|$measure
+Finance Amount (Local)|GL amount in the organisation's local currency|$measure
+Finance Amount|GL amount converted to USD with the monthly average FX rate|$measure
+Finance Amount (Consolidated)|USD amount weighted by effective ownership %|$measure
+Rollup Sign|+1 / -1 / 0: sign of the leaf account when rolled into [P&L Line] (unary operators resolved along the path)|$technical
+P&L Line|Any account of the chart of accounts (roll-up target) - pair with Rollup Sign|$dimension
+P&L Statement Line|Curated income-statement lines in presentation order|$dimension
+Effective Ownership %|Product of ownership % along the organisation path (consolidation)|$measure
+RFM Segment|Customer segment from Recency / Frequency / Monetary scoring|$dimension
+RFM Cell|Concatenated R, F and M scores (1-5 each)|$dimension
+Income Band|Yearly income band (IntervalMatch)|$dimension
+Customer Age Band|Age at the data anchor date, banded|$dimension
+Manager (Team Roll-up)|Every manager above the employee - selecting a manager selects the whole team|$dimension
+Reporting Line|Full management path from the CEO to the employee|$dimension
+As-Of Month|Month the rolling window ends in (as-of calendar)|$dimension
+As-Of Months Ago|Distance from the as-of month (0 = the month itself)|$technical
+Current List Price|List price of the current SCD-2 version of the product|$measure
+Is Placeholder Product|1 = sub-category level member used by survey facts|$flag
+CC Service Grade|Share of calls not answered within the service level (lower is better)|$measure
+FX Average Rate|USD per one unit of the currency, daily average|$measure

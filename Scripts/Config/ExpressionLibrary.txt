@@ -1,0 +1,111 @@
+Name|Type|Group|Label|Format|Expression|Description
+vSetTxn|set|Set|||DateType={'Transaction'}|Canonical date role: transaction date (order / snapshot / posting date)
+vSetShip|set|Set|||DateType={'Ship'}|Canonical date role: ship date (sales only)
+vSetDue|set|Set|||DateType={'Due'}|Canonical date role: due date (sales only)
+vSetSales|set|Set|||FactType={'Internet Sales','Reseller Sales'}|Both sales channels
+vSetIS|set|Set|||FactType={'Internet Sales'}|Internet channel
+vSetRS|set|Set|||FactType={'Reseller Sales'}|Reseller channel
+vSetQuota|set|Set|||FactType={'Sales Quota'}|Sales quota fact
+vSetInv|set|Set|||FactType={'Inventory'}|Month-end inventory snapshot fact
+vSetFin|set|Set|||FactType={'Finance'}|General ledger fact
+vSetCC|set|Set|||FactType={'Call Center'}|Call centre fact
+vSetSurvey|set|Set|||FactType={'Survey'}|Customer survey fact
+vSetFX|set|Set|||FactType={'FX Rate'}|Daily currency rates
+vSetActual|set|Set|||Scenario={'Actual'}|Finance scenario: actual
+vSetBudget|set|Set|||Scenario={'Budget'}|Finance scenario: budget
+vClearTime|set|Set|||[Date]=,[Year]=,[Quarter]=,[Month]=,[Year-Month]=,[Year-Quarter]=,[Year-Week]=,[Week]=,[Weekday]=,[Day]=,[Day Type]=,[Fiscal Year]=,[Fiscal Quarter]=,[Fiscal Year-Quarter]=,[Fiscal Month No]=,[Months Ago]=,MonthSeq=|Clears every calendar selection
+vSetCYTD|set|Set|||[%CYTD]={1}|Calendar YTD up to the data anchor
+vSetPYTD|set|Set|||[%PYTD]={1}|Same period prior calendar year
+vSetFYTD|set|Set|||[%FYTD]={1}|Fiscal YTD up to the data anchor
+vSetPFYTD|set|Set|||[%PFYTD]={1}|Same period prior fiscal year
+vSetR12|set|Set|||[%R12]={1}|Rolling 12 months to the anchor
+vSetPR12|set|Set|||[%PR12]={1}|Prior rolling 12 months
+vSetPYSel|set|Set|||MonthSeq={">=$(=Min(MonthSeq)-12)<=$(=Max(MonthSeq)-12)"}|Selection-aware: same months, one year earlier
+vSetLatestInvMonth|set|Set|||MonthSeq={"$(=Max({<FactType={'Inventory'},DateType={'Transaction'}>} MonthSeq))"}|Latest inventory snapshot month in the selection (semi-additive)
+vColorCY|color|Color|||'#1F4E79'|Primary colour - current period
+vColorPY|color|Color|||'#9DB4CC'|Secondary colour - comparison period
+vColorGood|color|Color|||'#2E7D32'|Favourable
+vColorBad|color|Color|||'#C62828'|Unfavourable
+vColorWarn|color|Color|||'#EF8F00'|Warning
+vE_Sales|measure|Sales|Sales|money|Sum({<$(vSetTxn),$(vSetSales)>} [Sales Amount])|Net sales amount (USD), both channels, by order date
+vE_SalesPY|measure|Sales|Sales LY (same period)|money|Sum({<$(vSetTxn),$(vSetSales),$(vClearTime),$(vSetPYSel)>} [Sales Amount])|Sales for the same months one year earlier than the current selection
+vE_SalesYoY|measure|Sales|Sales YoY %|pct|($(vE_Sales) - $(vE_SalesPY)) / $(vE_SalesPY)|Growth vs same period last year
+vE_SalesCYTD|measure|Sales|Sales YTD|money|Sum({<$(vSetTxn),$(vSetSales),$(vClearTime),$(vSetCYTD)>} [Sales Amount])|Calendar YTD to data anchor (ignores time selections)
+vE_SalesPYTD|measure|Sales|Sales PYTD|money|Sum({<$(vSetTxn),$(vSetSales),$(vClearTime),$(vSetPYTD)>} [Sales Amount])|Prior-year YTD to the same day
+vE_SalesYTDGrowth|measure|Sales|Sales YTD Growth %|pct|($(vE_SalesCYTD) - $(vE_SalesPYTD)) / $(vE_SalesPYTD)|YTD vs PYTD
+vE_SalesFYTD|measure|Sales|Sales FYTD|money|Sum({<$(vSetTxn),$(vSetSales),$(vClearTime),$(vSetFYTD)>} [Sales Amount])|Fiscal YTD (Jul-Jun) to data anchor
+vE_SalesR12|measure|Sales|Sales R12|money|Sum({<$(vSetTxn),$(vSetSales),$(vClearTime),$(vSetR12)>} [Sales Amount])|Rolling 12 months to data anchor
+vE_SalesPR12|measure|Sales|Sales Prior R12|money|Sum({<$(vSetTxn),$(vSetSales),$(vClearTime),$(vSetPR12)>} [Sales Amount])|The 12 months before the R12 window
+vE_SalesIS|measure|Sales|Internet Sales|money|Sum({<$(vSetTxn),$(vSetIS)>} [Sales Amount])|Internet channel sales
+vE_SalesRS|measure|Sales|Reseller Sales|money|Sum({<$(vSetTxn),$(vSetRS)>} [Sales Amount])|Reseller channel sales
+vE_SalesShip|measure|Sales|Sales (by Ship Date)|money|Sum({<$(vSetShip),$(vSetSales)>} [Sales Amount])|Sales attributed to the ship date (canonical calendar)
+vE_SalesDue|measure|Sales|Sales (by Due Date)|money|Sum({<$(vSetDue),$(vSetSales)>} [Sales Amount])|Sales attributed to the due date (canonical calendar)
+vE_SalesTxnCcy|measure|Sales|Sales (Txn Currency)|num2|Sum({<$(vSetTxn),$(vSetSales)>} [Sales Amount (Txn Currency)])|Sales in the transaction currency (daily FX) - use with Currency dimension
+vE_SalesR12AsOf|measure|Sales|Sales Rolling 12M|money|Sum({<$(vSetTxn),$(vSetSales),$(vClearTime),[As-Of Months Ago]={"<12"}>} [Sales Amount])|Rolling 12 months - use with [As-Of Month]
+vE_SalesR12AsOfPY|measure|Sales|Sales Rolling 12M LY|money|Sum({<$(vSetTxn),$(vSetSales),$(vClearTime),[As-Of Months Ago]={">=12<24"}>} [Sales Amount])|Prior rolling 12 months - use with [As-Of Month]
+vE_Cost|measure|Profitability|Product Cost|money|Sum({<$(vSetTxn),$(vSetSales)>} [Product Cost])|Standard cost of goods sold
+vE_GP|measure|Profitability|Gross Profit|money|Sum({<$(vSetTxn),$(vSetSales)>} [Gross Profit])|Sales - product cost
+vE_GMPct|measure|Profitability|Gross Margin %|pct|$(vE_GP) / $(vE_Sales)|Gross profit / sales
+vE_GMPctPY|measure|Profitability|Gross Margin % LY|pct|Sum({<$(vSetTxn),$(vSetSales),$(vClearTime),$(vSetPYSel)>} [Gross Profit]) / $(vE_SalesPY)|Gross margin same period last year
+vE_GMPctR12AsOf|measure|Profitability|Gross Margin % Rolling 12M|pct|Sum({<$(vSetTxn),$(vSetSales),$(vClearTime),[As-Of Months Ago]={"<12"}>} [Gross Profit]) / $(vE_SalesR12AsOf)|Rolling 12M margin - use with [As-Of Month]
+vE_Discount|measure|Profitability|Discount Amount|money|Sum({<$(vSetTxn),$(vSetSales)>} [Discount Amount])|Price discounts granted
+vE_DiscountPct|measure|Profitability|Discount %|pct|$(vE_Discount) / Sum({<$(vSetTxn),$(vSetSales)>} [Gross Sales Amount])|Discount / gross (list) sales
+vE_Freight|measure|Profitability|Freight|money|Sum({<$(vSetTxn),$(vSetSales)>} [Freight Amount])|Freight charged
+vE_FreightPct|measure|Profitability|Freight % of Sales|pct|$(vE_Freight) / $(vE_Sales)|Freight intensity
+vE_Orders|measure|Orders|Orders|int|Count({<$(vSetTxn),$(vSetSales)>} DISTINCT [Sales Order Number])|Distinct sales orders
+vE_OrderLines|measure|Orders|Order Lines|int|Sum({<$(vSetTxn),$(vSetSales)>} [Order Line Count])|Order lines
+vE_Units|measure|Orders|Units Sold|int|Sum({<$(vSetTxn),$(vSetSales)>} [Order Quantity])|Units sold
+vE_AOV|measure|Orders|Avg Order Value|money2|$(vE_Sales) / $(vE_Orders)|Sales per order
+vE_ASP|measure|Orders|Avg Selling Price|money2|$(vE_Sales) / $(vE_Units)|Sales per unit
+vE_LinesPerOrder|measure|Orders|Lines per Order|num2|$(vE_OrderLines) / $(vE_Orders)|Basket breadth
+vE_Customers|measure|Customers|Active Customers|int|Count({<$(vSetTxn),$(vSetIS)>} DISTINCT [%CustomerKey])|Internet customers with an order in the selection
+vE_NewCustomers|measure|Customers|New Customers|int|Count({<$(vSetTxn),$(vSetIS),[New vs Returning]={'New'}>} DISTINCT [%CustomerKey])|Customers placing their first ever order
+vE_ReturningCustomers|measure|Customers|Returning Customers|int|Count({<$(vSetTxn),$(vSetIS),[New vs Returning]={'Returning'}>} DISTINCT [%CustomerKey])|Customers with a repeat order
+vE_RepeatRate|measure|Customers|Repeat Customer %|pct|$(vE_ReturningCustomers) / $(vE_Customers)|Share of active customers who are repeat buyers
+vE_SalesPerCustomer|measure|Customers|Sales per Customer|money2|$(vE_SalesIS) / $(vE_Customers)|Internet sales per active customer
+vE_CustomerBase|measure|Customers|Customer Base|int|Count(DISTINCT [Customer ID])|Customers in the customer dimension (selection aware)
+vE_AvgCLV|measure|Customers|Avg Lifetime Value|money2|Avg([Lifetime Value])|Average customer lifetime value (dimension attribute)
+vE_Resellers|measure|Resellers|Active Resellers|int|Count({<$(vSetTxn),$(vSetRS)>} DISTINCT [%ResellerKey])|Resellers with an order in the selection
+vE_SalesPerReseller|measure|Resellers|Sales per Reseller|money|$(vE_SalesRS) / $(vE_Resellers)|Reseller sales per active reseller
+vE_Quota|measure|Salesforce|Sales Quota|money|Sum({<$(vSetTxn),$(vSetQuota)>} [Sales Quota Amount])|Quarterly quota (reseller sales reps)
+vE_QuotaAttain|measure|Salesforce|Quota Attainment %|pct|$(vE_SalesRS) / $(vE_Quota)|Reseller sales / quota
+vE_QuotaGap|measure|Salesforce|Quota Gap|money|$(vE_SalesRS) - $(vE_Quota)|Reseller sales minus quota
+vE_InvValueME|measure|Inventory|Inventory Value (Month-End)|money|Sum({<$(vSetTxn),$(vSetInv)>} [Inventory Value])|Month-end stock value - use with a MONTH dimension (semi-additive)
+vE_InvValue|measure|Inventory|Inventory Value|money|Sum({<$(vSetTxn),$(vSetInv),$(vClearTime),$(vSetLatestInvMonth)>} [Inventory Value])|Closing stock value at the latest snapshot in the selection
+vE_UnitsOnHand|measure|Inventory|Units On Hand|int|Sum({<$(vSetTxn),$(vSetInv),$(vClearTime),$(vSetLatestInvMonth)>} [Units On Hand])|Closing units at the latest snapshot in the selection
+vE_UnitsOnHandME|measure|Inventory|Units On Hand (Month-End)|int|Sum({<$(vSetTxn),$(vSetInv)>} [Units On Hand])|Month-end units - use with a MONTH dimension
+vE_UnitsIn|measure|Inventory|Units Received|int|Sum({<$(vSetTxn),$(vSetInv)>} [Units In])|Units into stock
+vE_UnitsOut|measure|Inventory|Units Issued|int|Sum({<$(vSetTxn),$(vSetInv)>} [Units Out])|Units out of stock
+vE_StockTurns|measure|Inventory|Stock Turns|num2|$(vE_UnitsOut) / Avg({<$(vSetTxn),$(vSetInv)>} Aggr(Sum({<$(vSetTxn),$(vSetInv)>} [Units On Hand]), MonthSeq))|Units issued / average month-end units on hand
+vE_DaysOfSupply|measure|Inventory|Days of Supply|num1|$(vE_UnitsOnHand) / (Sum({<$(vSetTxn),$(vSetInv),$(vClearTime),$(vSetLatestInvMonth)>} [Units Out]) / 30)|Closing units / average daily issues of the latest month
+vE_SKUsBelowROP|measure|Inventory|SKUs Below Reorder Point|int|Sum(Aggr(If(Sum({<$(vSetTxn),$(vSetInv),$(vClearTime),$(vSetLatestInvMonth)>} [Units On Hand]) < Only([Reorder Point]), 1, 0), [%ProductKey]))|Products whose closing stock is under the reorder point
+vE_FinActual|measure|Finance|GL Actual|money|Sum({<$(vSetTxn),$(vSetFin),$(vSetActual)>} [Finance Amount] * [Rollup Sign])|Signed GL actual (USD) - use with [P&L Line] or [P&L Statement Line]
+vE_FinBudget|measure|Finance|GL Budget|money|Sum({<$(vSetTxn),$(vSetFin),$(vSetBudget)>} [Finance Amount] * [Rollup Sign])|Signed GL budget (USD) - use with [P&L Line] or [P&L Statement Line]
+vE_FinVar|measure|Finance|GL Variance|money|$(vE_FinActual) - $(vE_FinBudget)|Actual - budget
+vE_FinVarPct|measure|Finance|GL Variance %|pct|($(vE_FinActual) - $(vE_FinBudget)) / Fabs($(vE_FinBudget))|Variance vs budget
+vE_FinNetSales|measure|Finance|Net Sales (GL)|money|Sum({<$(vSetTxn),$(vSetFin),$(vSetActual),[P&L Line]={'Net Sales'}>} [Finance Amount] * [Rollup Sign])|Net sales from the general ledger
+vE_FinCOGS|measure|Finance|Cost of Sales (GL)|money|Sum({<$(vSetTxn),$(vSetFin),$(vSetActual),[P&L Line]={'Total Cost of Sales'}>} [Finance Amount] * [Rollup Sign])|Total cost of sales
+vE_FinGM|measure|Finance|Gross Margin (GL)|money|Sum({<$(vSetTxn),$(vSetFin),$(vSetActual),[P&L Line]={'Gross Margin'}>} [Finance Amount] * [Rollup Sign])|Gross margin
+vE_FinOpex|measure|Finance|Operating Expenses (GL)|money|Sum({<$(vSetTxn),$(vSetFin),$(vSetActual),[P&L Line]={'Operating Expenses'}>} [Finance Amount] * [Rollup Sign])|Operating expenses
+vE_FinOpProfit|measure|Finance|Operating Profit (GL)|money|Sum({<$(vSetTxn),$(vSetFin),$(vSetActual),[P&L Line]={'Operating Profit'}>} [Finance Amount] * [Rollup Sign])|Operating profit
+vE_FinOther|measure|Finance|Other Income & Expense (GL)|money|Sum({<$(vSetTxn),$(vSetFin),$(vSetActual),[P&L Line]={'Other Income and Expense'}>} [Finance Amount] * [Rollup Sign])|Non-operating result
+vE_FinTaxes|measure|Finance|Taxes (GL)|money|Sum({<$(vSetTxn),$(vSetFin),$(vSetActual),[P&L Line]={'Taxes'}>} [Finance Amount] * [Rollup Sign])|Income taxes
+vE_FinNetIncome|measure|Finance|Net Income (GL)|money|Sum({<$(vSetTxn),$(vSetFin),$(vSetActual),[P&L Line]={'Net Income'}>} [Finance Amount] * [Rollup Sign])|Net income
+vE_FinNetIncomeBud|measure|Finance|Net Income Budget (GL)|money|Sum({<$(vSetTxn),$(vSetFin),$(vSetBudget),[P&L Line]={'Net Income'}>} [Finance Amount] * [Rollup Sign])|Budgeted net income
+vE_FinNetIncomeCons|measure|Finance|Net Income Consolidated|money|Sum({<$(vSetTxn),$(vSetFin),$(vSetActual),[P&L Line]={'Net Income'}>} [Finance Amount (Consolidated)] * [Rollup Sign])|Net income weighted by effective ownership %
+vE_FinNetMargin|measure|Finance|Net Margin % (GL)|pct|$(vE_FinNetIncome) / $(vE_FinNetSales)|Net income / net sales
+vE_FinOpMargin|measure|Finance|Operating Margin % (GL)|pct|$(vE_FinOpProfit) / $(vE_FinNetSales)|Operating profit / net sales
+vE_CCCalls|measure|Operations|Calls|int|Sum({<$(vSetTxn),$(vSetCC)>} [CC Calls])|Inbound calls
+vE_CCOrders|measure|Operations|Call Center Orders|int|Sum({<$(vSetTxn),$(vSetCC)>} [CC Orders])|Orders taken by phone
+vE_CCConversion|measure|Operations|Call Conversion %|pct|$(vE_CCOrders) / $(vE_CCCalls)|Orders per call
+vE_CCServiceGrade|measure|Operations|Service Grade|pct|Sum({<$(vSetTxn),$(vSetCC)>} [CC Service Grade] * [CC Calls]) / $(vE_CCCalls)|Call-weighted service grade (share of calls abandoned/late; lower is better)
+vE_CCAutoRate|measure|Operations|Automated Response %|pct|Sum({<$(vSetTxn),$(vSetCC)>} [CC Automatic Responses]) / $(vE_CCCalls)|Calls handled by IVR
+vE_CCIssues|measure|Operations|Issues Raised|int|Sum({<$(vSetTxn),$(vSetCC)>} [CC Issues Raised])|Issues raised
+vE_CCMinPerIssue|measure|Operations|Avg Minutes per Issue|num1|Sum({<$(vSetTxn),$(vSetCC)>} [CC Avg Minutes Per Issue] * [CC Issues Raised]) / $(vE_CCIssues)|Issue-weighted handling time
+vE_CCCallsPerOp|measure|Operations|Calls per Operator|num1|$(vE_CCCalls) / Sum({<$(vSetTxn),$(vSetCC)>} [CC Operators])|Operator productivity
+vE_DaysToShip|measure|Operations|Avg Days to Ship|num1|Avg({<$(vSetTxn),$(vSetSales)>} [Days To Ship])|Order-to-ship lead time
+vE_LatePct|measure|Operations|Late Shipment %|pct|Sum({<$(vSetTxn),$(vSetSales)>} [Late Shipment Flag]) / $(vE_OrderLines)|Order lines shipped after due date
+vE_Surveys|measure|Operations|Survey Responses|int|Sum({<$(vSetTxn),$(vSetSurvey)>} [Survey Responses])|Customer survey responses
+vE_FXAvg|measure|Operations|FX Avg Rate (USD)|rate|Avg({<$(vSetTxn),$(vSetFX)>} [FX Average Rate])|Average USD per unit of currency
+vE_ReasonLines|measure|Customers|Order Lines (by Reason)|int|Count({<$(vSetTxn),$(vSetIS)>} DISTINCT [%SalesLineKey])|Internet order lines - many-to-many safe with [Sales Reason]
+vE_FactRows|measure|Model|Fact Rows|int|Count(FactType)|Rows in the concatenated fact

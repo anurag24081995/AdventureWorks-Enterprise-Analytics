@@ -1,0 +1,7 @@
+///$tab Exit
+CALL Log.Start;
+CALL Log.Table('$(vTier)', 'Final', 'Fact');
+
+LET vElapsed = Round((Now(1) - $(vReloadStart)) * 86400);
+TRACE >>> Model reload completed in $(vElapsed) s - fact rows: $(=NoOfRows('Fact'));
+LET vElapsed = ; LET vQvdExists = ; LET vTier = ;

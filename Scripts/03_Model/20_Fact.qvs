@@ -1,0 +1,68 @@
+///$tab Link Fact
+/*
+  All eight transform fact QVDs are concatenated into ONE table.
+  Every load is a pure "LOAD * FROM qvd" -> stays QVD-optimised.
+*/
+CALL Log.Start;
+
+Fact:
+LOAD * FROM [$(vPathTransform)FACT_InternetSales.qvd] (qvd);
+
+FOR EACH vFactQvd IN 'FACT_ResellerSales', 'FACT_SalesQuota', 'FACT_Inventory', 'FACT_Finance', 'FACT_CallCenter', 'FACT_Survey', 'FACT_FXRate'
+    Concatenate(Fact)
+    LOAD * FROM [$(vPathTransform)$(vFactQvd).qvd] (qvd);
+NEXT vFactQvd
+LET vFactQvd = ;
+
+CALL Log.Table('$(vTier)', 'Concatenate', 'Fact');
+
+///$tab Canonical Date
+/*
+  Data anchor ("today" of the data set) = month-end of the LAST month in which
+  BOTH sales channels report.  Internet sales run two months longer than
+  reseller sales; anchoring on the common month keeps YTD / R12 KPIs fair.
+*/
+tmp_ChannelMax:
+LOAD
+    FactType,
+    Max(_TxnDate)                         AS ChannelMaxDate
+RESIDENT Fact
+WHERE Match(FactType, 'Internet Sales', 'Reseller Sales')
+GROUP BY FactType;
+
+tmp_Anchor:
+LOAD Min(ChannelMaxDate)                  AS AnchorDate
+RESIDENT tmp_ChannelMax;
+
+LET vAnchorDate = Floor(MonthEnd(Peek('AnchorDate', 0, 'tmp_Anchor')));
+DROP TABLES tmp_ChannelMax, tmp_Anchor;
+TRACE >>> Data anchor date = $(vAnchorDate);
+
+// ---- Date bridge: one row per (fact row, date role) -----------------------------------
+CALL Log.Start;
+
+DateBridge:
+LOAD
+    %FactKey,
+    Floor(_TxnDate)                       AS %DateKey,
+    'Transaction'                         AS DateType
+RESIDENT Fact;
+
+Concatenate(DateBridge)
+LOAD
+    %FactKey,
+    Floor([Ship Date])                    AS %DateKey,
+    'Ship'                                AS DateType
+RESIDENT Fact
+WHERE Len([Ship Date]) > 0;
+
+Concatenate(DateBridge)
+LOAD
+    %FactKey,
+    Floor([Due Date])                     AS %DateKey,
+    'Due'                                 AS DateType
+RESIDENT Fact
+WHERE Len([Due Date]) > 0;
+
+DROP FIELD _TxnDate FROM Fact;
+CALL Log.Table('$(vTier)', 'Build', 'DateBridge');

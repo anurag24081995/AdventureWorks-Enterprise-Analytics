@@ -1,0 +1,28 @@
+///$tab Section Access
+/*
+  Row-level security by sales-territory group (switch: vEnableSectionAccess).
+  The reduction field TERRITORY_GROUP lives on DIM_SalesTerritory.
+  Facts without a territory (Finance, Inventory, Call Center, FX) are only
+  visible to users whose TERRITORY_GROUP row is '*' (strict reduction).
+  Replace the USERID values with your directory accounts before enabling.
+*/
+IF $(vEnableSectionAccess) = 1 THEN
+
+    LEFT JOIN (DIM_SalesTerritory)
+    LOAD DISTINCT
+        [Territory Group],
+        Upper([Territory Group])          AS TERRITORY_GROUP
+    RESIDENT DIM_SalesTerritory;
+
+    Section Access;
+    LOAD * INLINE [
+    ACCESS, USERID, TERRITORY_GROUP
+    ADMIN, INTERNAL\SA_SCHEDULER, *
+    ADMIN, DOMAIN\QLIK_ADMIN, *
+    USER, DOMAIN\SALES_EUROPE, EUROPE
+    USER, DOMAIN\SALES_NA, NORTH AMERICA
+    USER, DOMAIN\SALES_PACIFIC, PACIFIC
+    ];
+    Section Application;
+
+ENDIF

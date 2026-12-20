@@ -1,0 +1,31 @@
+///$tab Main
+/*
+===============================================================================
+  TIER 3 - MODEL / PRESENTATION    (app: AdventureWorks Enterprise Analytics)
+-------------------------------------------------------------------------------
+  Data model: "Concatenated Link Fact" star schema
+
+                  DIM_Product   DIM_Customer   DIM_Reseller   DIM_Employee--BRG_EmployeeRollup
+                          \         |              |            /
+   DIM_Promotion ---------- [ Fact ]  (8 fact types, one table) ------- DIM_Organization
+   DIM_Currency  ----------/   |   |   \                         \----- DIM_DepartmentGroup
+   DIM_SalesTerritory -----    |   |    \-- BRG_SalesReason        \--- DIM_Scenario
+                               |   |                                \-- DIM_Account--BRG_AccountRollup
+                       DateBridge  (Transaction / Ship / Due)
+                               |
+                       MasterCalendar -- AsOfCalendar (rolling periods)
+
+  Fact types (FactType): Internet Sales | Reseller Sales | Sales Quota | Inventory
+                         Finance | Call Center | Survey | FX Rate
+
+  Why a concatenated fact instead of a link table?
+    * facts share most dimensions but at different grains -> link table would
+      need a composite key per grain combination and grows with every fact
+    * one fact table = no synthetic keys, no loops, single association path,
+      fastest calculation engine performance; FactType drives set analysis
+  Why a canonical date bridge?
+    * sales have three dates (order / ship / due) -> one calendar, DateType
+      chooses the role in set analysis ($(vSetTxn) / $(vSetShip))
+===============================================================================
+*/
+SET vTier = 'Model';

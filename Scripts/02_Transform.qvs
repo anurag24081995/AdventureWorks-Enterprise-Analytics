@@ -1,0 +1,872 @@
+///$tab Transform - Readme
+/*
+===============================================================================
+  TIER 2 - TRANSFORM    (app: AW_02_Transform)
+-------------------------------------------------------------------------------
+  Reads Raw_*.qvd, applies all business rules once, and publishes conformed
+  QVDs consumed by any number of front-end apps.
+
+  Techniques used
+    * Mapping tables + ApplyMap()          snowflake -> star flattening
+    * Composite-key FX mapping             daily & monthly currency conversion
+    * Hierarchy() / HierarchyBelongsTo()   employee, organisation, GL accounts
+    * Signed account roll-up bridge        unary operators (+ - ~) resolved
+                                           along every leaf->ancestor path
+    * Path product via Exp(Sum(Log()))     effective ownership consolidation
+    * IntervalMatch()                      income bands, order-value bands
+    * Order By + Previous()/Peek()         order sequencing, new vs returning
+    * Fractile() thresholds                RFM quintile scoring
+    * SCD type-2 handling                  current vs historical product attrs
+    * Grain alignment                      sub-category placeholders for surveys,
+                                           daily inventory -> month-end snapshot
+  Outputs (Data/2_Transform)
+    DIM_*  conformed dimensions      FACT_*  one QVD per business process
+    BRG_*  bridge / roll-up tables
+===============================================================================
+*/
+SET vTier = 'Transform';
+
+///$tab Mapping Tables
+CALL Log.Start;
+
+// ---- Currency -------------------------------------------------------------------
+Map_Currency_Code:
+MAPPING LOAD CurrencyKey, CurrencyAlternateKey
+FROM [$(vPathExtract)Raw_DimCurrency.qvd] (qvd);
+
+// Daily FX  (key: CurrencyKey|DateKey  ->  USD per 1 unit of currency)
+Map_FX_Daily:
+MAPPING LOAD CurrencyKey & '|' & DateKey, AverageRate
+FROM [$(vPathExtract)Raw_FactCurrencyRate.qvd] (qvd);
+
+// Monthly average FX (key: CurrencyKey|YYYYMM)  - used where only a month is known
+tmp_FXMonthly:
+LOAD
+    CurrencyKey,
+    Year(Date) * 100 + Month(Date)     AS YM,
+    AverageRate
+FROM [$(vPathExtract)Raw_FactCurrencyRate.qvd] (qvd);
+
+tmp_FXMonthlyAgg:
+LOAD
+    CurrencyKey & '|' & YM             AS FXKey,
+    Avg(AverageRate)                   AS FXRate
+RESIDENT tmp_FXMonthly
+GROUP BY CurrencyKey, YM;
+
+Map_FX_Monthly:
+MAPPING LOAD FXKey, FXRate RESIDENT tmp_FXMonthlyAgg;
+DROP TABLES tmp_FXMonthly, tmp_FXMonthlyAgg;
+
+// ---- Sales territory ---------------------------------------------------------------
+Map_Territory_Region:
+MAPPING LOAD SalesTerritoryKey, SalesTerritoryRegion
+FROM [$(vPathExtract)Raw_DimSalesTerritory.qvd] (qvd);
+
+// ---- Geography (denormalised into Customer & Reseller -> avoids a geo loop) ---------
+Map_Geo_City:
+MAPPING LOAD GeographyKey, City FROM [$(vPathExtract)Raw_DimGeography.qvd] (qvd);
+Map_Geo_State:
+MAPPING LOAD GeographyKey, StateProvinceName FROM [$(vPathExtract)Raw_DimGeography.qvd] (qvd);
+Map_Geo_Country:
+MAPPING LOAD GeographyKey, EnglishCountryRegionName FROM [$(vPathExtract)Raw_DimGeography.qvd] (qvd);
+Map_Geo_Postal:
+MAPPING LOAD GeographyKey, PostalCode FROM [$(vPathExtract)Raw_DimGeography.qvd] (qvd);
+
+// ---- Product snowflake -------------------------------------------------------------
+Map_Subcat_Name:
+MAPPING LOAD ProductSubcategoryKey, EnglishProductSubcategoryName
+FROM [$(vPathExtract)Raw_DimProductSubcategory.qvd] (qvd);
+Map_Subcat_Category:
+MAPPING LOAD ProductSubcategoryKey, ProductCategoryKey
+FROM [$(vPathExtract)Raw_DimProductSubcategory.qvd] (qvd);
+Map_Category_Name:
+MAPPING LOAD ProductCategoryKey, EnglishProductCategoryName
+FROM [$(vPathExtract)Raw_DimProductCategory.qvd] (qvd);
+
+// SCD-2: current version attributes per natural key (ProductAlternateKey)
+Map_Product_CurrentListPrice:
+MAPPING LOAD ProductAlternateKey, ListPrice
+FROM [$(vPathExtract)Raw_DimProduct.qvd] (qvd)
+WHERE Status = 'Current';
+Map_Product_CurrentCost:
+MAPPING LOAD ProductAlternateKey, StandardCost
+FROM [$(vPathExtract)Raw_DimProduct.qvd] (qvd)
+WHERE Status = 'Current';
+
+// ---- Internet sales reasons --------------------------------------------------------
+Map_Reason_Name:
+MAPPING LOAD SalesReasonKey, SalesReasonName FROM [$(vPathExtract)Raw_DimSalesReason.qvd] (qvd);
+Map_Reason_Type:
+MAPPING LOAD SalesReasonKey, SalesReasonReasonType FROM [$(vPathExtract)Raw_DimSalesReason.qvd] (qvd);
+
+// ---- Organisation -----------------------------------------------------------------
+Map_Org_Currency:
+MAPPING LOAD OrganizationKey, CurrencyKey
+FROM [$(vPathExtract)Raw_DimOrganization.qvd] (qvd);
+
+// ---- P&L statement layout (presentation order of the curated income statement) -------
+Map_PnL_Order:
+MAPPING LOAD * INLINE [
+AccountKey, PnLOrder
+51, 10
+53, 20
+54, 30
+50, 40
+55, 50
+49, 60
+58, 70
+48, 80
+88, 90
+94, 100
+47, 110
+];
+
+// ---- Data anchor (latest order date across channels) ----------------------------------
+tmp_Anchor:
+LOAD Max(OrderDate) AS AnchorDate
+FROM [$(vPathExtract)Raw_FactInternetSales.qvd] (qvd);
+LET vAnchorDate = Floor(Peek('AnchorDate', 0, 'tmp_Anchor'));
+DROP TABLE tmp_Anchor;
+TRACE >>> Transform anchor date = $(vAnchorDate);
+
+CALL Log.Table('$(vTier)', 'Mapping', 'Map_* (in memory)');
+
+///$tab DIM Product
+CALL Log.Start;
+
+DIM_Product:
+LOAD
+    ProductKey                                                       AS %ProductKey,
+    ProductAlternateKey                                              AS [Product SKU],
+    EnglishProductName                                               AS [Product],
+    ApplyMap('Map_Subcat_Name', ProductSubcategoryKey, 'Components')AS [Product Subcategory],
+    ApplyMap('Map_Category_Name',
+        ApplyMap('Map_Subcat_Category', ProductSubcategoryKey, Null()), 'Components') AS [Product Category],
+    Coalesce(ModelName, 'n/a')                                       AS [Product Model],
+    Coalesce(Color, 'NA')                                            AS [Product Color],
+    If(Len(Trim(Size)) > 0, Trim(Size), 'n/a')                       AS [Product Size],
+    Coalesce(Pick(Match(Trim(ProductLine), 'R', 'M', 'T', 'S'),
+                  'Road', 'Mountain', 'Touring', 'Standard'), 'n/a') AS [Product Line],
+    Coalesce(Pick(Match(Trim(Class), 'H', 'M', 'L'),
+                  'High', 'Medium', 'Low'), 'n/a')                   AS [Product Class],
+    Coalesce(Pick(Match(Trim(Style), 'W', 'M', 'U'),
+                  'Womens', 'Mens', 'Universal'), 'n/a')             AS [Product Style],
+    If(FinishedGoodsFlag = 1, 'Finished Good', 'Component')          AS [Product Type],
+    StandardCost                                                     AS [Standard Cost],
+    ListPrice                                                        AS [List Price],
+    DealerPrice                                                      AS [Dealer Price],
+    ApplyMap('Map_Product_CurrentListPrice', ProductAlternateKey, ListPrice)   AS [Current List Price],
+    ApplyMap('Map_Product_CurrentCost',      ProductAlternateKey, StandardCost) AS [Current Standard Cost],
+    SafetyStockLevel                                                 AS [Safety Stock Level],
+    ReorderPoint                                                     AS [Reorder Point],
+    DaysToManufacture                                                AS [Days To Manufacture],
+    Date(StartDate)                                                  AS [Product Valid From],
+    Date(EndDate)                                                    AS [Product Valid To],
+    If(Status = 'Current', 'Current', 'Historical')                  AS [Product Version Status],
+    0                                                                AS [Is Placeholder Product]
+FROM [$(vPathExtract)Raw_DimProduct.qvd] (qvd);
+
+// Grain alignment: survey facts are captured at sub-category level.  One
+// placeholder member per sub-category lets them use the SAME product dimension
+// (category / sub-category filters work across sales, inventory and surveys).
+Concatenate(DIM_Product)
+LOAD
+    100000 + ProductSubcategoryKey                                   AS %ProductKey,
+    'SUBCAT-' & ProductSubcategoryKey                                AS [Product SKU],
+    '<' & EnglishProductSubcategoryName & ' - all models>'           AS [Product],
+    EnglishProductSubcategoryName                                    AS [Product Subcategory],
+    ApplyMap('Map_Category_Name', ProductCategoryKey, 'n/a')         AS [Product Category],
+    'n/a'                                                            AS [Product Model],
+    'n/a'                                                            AS [Product Color],
+    'n/a'                                                            AS [Product Size],
+    'n/a'                                                            AS [Product Line],
+    'n/a'                                                            AS [Product Class],
+    'n/a'                                                            AS [Product Style],
+    'Sub-category Level'                                             AS [Product Type],
+    'Current'                                                        AS [Product Version Status],
+    1                                                                AS [Is Placeholder Product]
+FROM [$(vPathExtract)Raw_DimProductSubcategory.qvd] (qvd);
+
+CALL Qvd.StoreAndDrop('$(vTier)', 'DIM_Product', '$(vPathTransform)');
+
+///$tab DIM Reference
+CALL Log.Start;
+
+DIM_Currency:
+LOAD
+    CurrencyKey                       AS %CurrencyKey,
+    CurrencyAlternateKey              AS [Currency Code],
+    CurrencyName                      AS [Currency]
+FROM [$(vPathExtract)Raw_DimCurrency.qvd] (qvd);
+CALL Qvd.StoreAndDrop('$(vTier)', 'DIM_Currency', '$(vPathTransform)');
+
+CALL Log.Start;
+DIM_SalesTerritory:
+LOAD
+    SalesTerritoryKey                 AS %SalesTerritoryKey,
+    SalesTerritoryGroup               AS [Territory Group],
+    SalesTerritoryCountry             AS [Territory Country],
+    SalesTerritoryRegion              AS [Territory Region]
+FROM [$(vPathExtract)Raw_DimSalesTerritory.qvd] (qvd);
+CALL Qvd.StoreAndDrop('$(vTier)', 'DIM_SalesTerritory', '$(vPathTransform)');
+
+CALL Log.Start;
+DIM_Promotion:
+LOAD
+    PromotionKey                      AS %PromotionKey,
+    EnglishPromotionName              AS [Promotion],
+    EnglishPromotionType              AS [Promotion Type],
+    EnglishPromotionCategory          AS [Promotion Category],
+    DiscountPct                       AS [Promotion Discount %],
+    Date(StartDate)                   AS [Promotion Start],
+    Date(EndDate)                     AS [Promotion End],
+    If(PromotionKey = 1, 'No Promotion', 'Promoted') AS [Promotion Flag]
+FROM [$(vPathExtract)Raw_DimPromotion.qvd] (qvd);
+CALL Qvd.StoreAndDrop('$(vTier)', 'DIM_Promotion', '$(vPathTransform)');
+
+CALL Log.Start;
+DIM_Scenario:
+LOAD
+    ScenarioKey                       AS %ScenarioKey,
+    ScenarioName                      AS [Scenario]
+FROM [$(vPathExtract)Raw_DimScenario.qvd] (qvd);
+CALL Qvd.StoreAndDrop('$(vTier)', 'DIM_Scenario', '$(vPathTransform)');
+
+CALL Log.Start;
+DIM_DepartmentGroup:
+Hierarchy(%DepartmentGroupKey, %ParentDepartmentGroupKey, [Department Group], [Parent Department Group], [Department Group], [Department Path], ' > ', [Department Depth])
+LOAD
+    DepartmentGroupKey                AS %DepartmentGroupKey,
+    ParentDepartmentGroupKey          AS %ParentDepartmentGroupKey,
+    DepartmentGroupName               AS [Department Group]
+FROM [$(vPathExtract)Raw_DimDepartmentGroup.qvd] (qvd);
+CALL Util.RenameHierarchyLevels('DIM_DepartmentGroup', 'Department Group', 'Department Level');
+CALL Qvd.StoreAndDrop('$(vTier)', 'DIM_DepartmentGroup', '$(vPathTransform)');
+
+CALL Log.Start;
+BRG_SalesReason:
+LOAD
+    SalesOrderNumber & '|' & SalesOrderLineNumber                     AS %SalesLineKey,
+    ApplyMap('Map_Reason_Name', SalesReasonKey, 'Unknown')            AS [Sales Reason],
+    ApplyMap('Map_Reason_Type', SalesReasonKey, 'Unknown')            AS [Sales Reason Type]
+FROM [$(vPathExtract)Raw_FactInternetSalesReason.qvd] (qvd);
+CALL Qvd.StoreAndDrop('$(vTier)', 'BRG_SalesReason', '$(vPathTransform)');
+
+///$tab DIM Organisation
+/*
+  Organisation hierarchy with consolidation:
+    effective ownership = product of PercentageOfOwnership along the path
+    root -> entity, computed as Exp(Sum(Log(x))) over the exploded path.
+*/
+CALL Log.Start;
+
+DIM_Organization:
+Hierarchy(%OrganizationKey, %ParentOrganizationKey, [Organization], [Parent Organization], [_OwnText], [_OwnPath], '/', [Organization Depth])
+LOAD
+    OrganizationKey                                         AS %OrganizationKey,
+    ParentOrganizationKey                                   AS %ParentOrganizationKey,
+    OrganizationName                                        AS [Organization],
+    Num#('0' & Trim(PercentageOfOwnership))                 AS [Ownership %],
+    Text(Num#('0' & Trim(PercentageOfOwnership)))           AS [_OwnText],
+    ApplyMap('Map_Currency_Code', CurrencyKey, 'USD')       AS [Organization Currency]
+FROM [$(vPathExtract)Raw_DimOrganization.qvd] (qvd);
+
+tmp_OwnPath:
+LOAD
+    %OrganizationKey,
+    Num#(SubField([_OwnPath], '/'))                         AS OwnPart
+RESIDENT DIM_Organization;
+
+LEFT JOIN (DIM_Organization)
+LOAD
+    %OrganizationKey,
+    Exp(Sum(Log(OwnPart)))                                  AS [Effective Ownership %]
+RESIDENT tmp_OwnPath
+GROUP BY %OrganizationKey;
+
+DROP TABLE tmp_OwnPath;
+DROP FIELDS [_OwnText], [_OwnPath] FROM DIM_Organization;
+CALL Util.RenameHierarchyLevels('DIM_Organization', 'Organization', 'Entity Level');
+
+Map_Org_EffOwnership:
+MAPPING LOAD %OrganizationKey, [Effective Ownership %] RESIDENT DIM_Organization;
+
+CALL Qvd.StoreAndDrop('$(vTier)', 'DIM_Organization', '$(vPathTransform)');
+
+///$tab DIM Account (GL)
+/*
+  General-ledger chart of accounts (parent/child, SSAS-style unary operators)
+    +  child adds to parent      -  child subtracts from parent
+    ~  child is ignored in the roll-up (statistical accounts)
+
+  BRG_AccountRollup = one row per (leaf account, ancestor) with [Rollup Sign]
+  = product of the operators on the path leaf -> ancestor (ancestor excluded).
+  Value of ANY P&L line = Sum([Finance Amount] * [Rollup Sign]) for that line,
+  so the whole income statement is computed by the associative engine with
+  no hard-coded formulas.
+*/
+CALL Log.Start;
+
+tmp_Account:
+LOAD
+    AccountKey                         AS %AccountKey,
+    ParentAccountKey                   AS %ParentAccountKey,
+    AccountDescription                 AS AccName,
+    AccountCodeAlternateKey            AS AccCode,
+    Coalesce(AccountType, 'Header')    AS AccType,
+    Operator                           AS AccOp,
+    ValueType                          AS AccValueType
+FROM [$(vPathExtract)Raw_DimAccount.qvd] (qvd);
+
+DIM_Account:
+Hierarchy(%AccountKey, %ParentAccountKey, [Account], [Parent Account], [_AccOp], [_AccOpPath], '/', [Account Depth])
+LOAD
+    %AccountKey,
+    %ParentAccountKey,
+    AccName                            AS [Account],
+    AccCode                            AS [Account Code],
+    AccType                            AS [Account Type],
+    AccValueType                       AS [Account Value Type],
+    AccOp                              AS [Account Operator],
+    AccOp                              AS [_AccOp]
+RESIDENT tmp_Account;
+
+Map_Account_OpPath:
+MAPPING LOAD %AccountKey, PurgeChar([_AccOpPath], '/') RESIDENT DIM_Account;
+DROP FIELDS [_AccOp], [_AccOpPath] FROM DIM_Account;
+CALL Util.RenameHierarchyLevels('DIM_Account', 'Account', 'Account Level');
+
+tmp_AccountBelongs:
+HierarchyBelongsTo(%AccountKey, %ParentAccountKey, AccName, RollupKey, RollupName, DepthDiff)
+LOAD %AccountKey, %ParentAccountKey, AccName RESIDENT tmp_Account;
+
+BRG_AccountRollup:
+LOAD
+    %AccountKey,
+    Dual(RollupName, RollupKey)                                       AS [P&L Line],
+    DepthDiff                                                         AS [P&L Line Distance],
+    If(Index(Right(OpPath, DepthDiff), '~') > 0, 0,
+       If(Mod(SubStringCount(Right(OpPath, DepthDiff), '-'), 2) = 1, -1, 1)) AS [Rollup Sign],
+    If(Len(ApplyMap('Map_PnL_Order', RollupKey, '')) > 0,
+       Dual(RollupName, ApplyMap('Map_PnL_Order', RollupKey)))       AS [P&L Statement Line]
+;
+LOAD
+    %AccountKey,
+    RollupKey,
+    RollupName,
+    DepthDiff,
+    ApplyMap('Map_Account_OpPath', %AccountKey, '')                   AS OpPath
+RESIDENT tmp_AccountBelongs;
+
+DROP TABLES tmp_Account, tmp_AccountBelongs;
+CALL Qvd.StoreAndDrop('$(vTier)', 'DIM_Account', '$(vPathTransform)');
+CALL Log.Start;
+CALL Qvd.StoreAndDrop('$(vTier)', 'BRG_AccountRollup', '$(vPathTransform)');
+
+///$tab DIM Employee
+/*
+  Employee (SCD-2) with management hierarchy.
+    DIM_Employee        : Hierarchy() -> Org Level 1..n, path, depth
+    BRG_EmployeeRollup  : HierarchyBelongsTo() -> select a manager and see the
+                          quota / sales of the WHOLE team underneath.
+  PII (national id, phone, e-mail, emergency contact, pay) deliberately excluded.
+*/
+CALL Log.Start;
+
+tmp_Employee:
+LOAD
+    EmployeeKey                                         AS %EmployeeKey,
+    ParentEmployeeKey                                   AS %ParentEmployeeKey,
+    FirstName & ' ' & LastName                          AS EmpName,
+    Title,
+    DepartmentName,
+    SalesTerritoryKey,
+    HireDate,
+    SalesPersonFlag,
+    Status,
+    Gender,
+    StartDate,
+    EndDate
+FROM [$(vPathExtract)Raw_DimEmployee.qvd] (qvd);
+
+DIM_Employee:
+Hierarchy(%EmployeeKey, %ParentEmployeeKey, [Employee], [Reports To], [Employee], [Reporting Line], ' > ', [Org Depth])
+LOAD
+    %EmployeeKey,
+    %ParentEmployeeKey,
+    EmpName                                             AS [Employee],
+    Title                                               AS [Employee Title],
+    DepartmentName                                      AS [Employee Department],
+    ApplyMap('Map_Territory_Region', SalesTerritoryKey, 'n/a') AS [Employee Home Territory],
+    Date(HireDate)                                      AS [Hire Date],
+    Year(HireDate)                                      AS [Hire Year],
+    If(SalesPersonFlag = 1, 'Sales Rep', 'Non-Sales')   AS [Employee Role],
+    If(Status = 'Current', 'Current', 'Historical')     AS [Employee Version Status],
+    If(Gender = 'M', 'Male', 'Female')                  AS [Employee Gender],
+    Date(StartDate)                                     AS [Employee Valid From],
+    Date(EndDate)                                       AS [Employee Valid To]
+RESIDENT tmp_Employee;
+CALL Util.RenameHierarchyLevels('DIM_Employee', 'Employee', 'Org Level');
+
+tmp_EmpBelongs:
+HierarchyBelongsTo(%EmployeeKey, %ParentEmployeeKey, EmpName, ManagerKey, ManagerName, ManagerDistance)
+LOAD %EmployeeKey, %ParentEmployeeKey, EmpName RESIDENT tmp_Employee;
+
+BRG_EmployeeRollup:
+LOAD
+    %EmployeeKey,
+    ManagerName                                         AS [Manager (Team Roll-up)],
+    ManagerDistance                                     AS [Levels Below Manager]
+RESIDENT tmp_EmpBelongs;
+
+DROP TABLES tmp_Employee, tmp_EmpBelongs;
+CALL Qvd.StoreAndDrop('$(vTier)', 'DIM_Employee', '$(vPathTransform)');
+CALL Log.Start;
+CALL Qvd.StoreAndDrop('$(vTier)', 'BRG_EmployeeRollup', '$(vPathTransform)');
+
+///$tab DIM Reseller
+CALL Log.Start;
+
+DIM_Reseller:
+LOAD
+    ResellerKey                                                    AS %ResellerKey,
+    ResellerAlternateKey                                           AS [Reseller ID],
+    ResellerName                                                   AS [Reseller],
+    BusinessType                                                   AS [Reseller Business Type],
+    Coalesce(ProductLine, 'n/a')                                   AS [Reseller Product Line],
+    Pick(Match(OrderFrequency, 'A', 'S', 'Q'), 'Annual', 'Semi-Annual', 'Quarterly') AS [Reseller Order Frequency],
+    NumberEmployees                                                AS [Reseller Employees],
+    Dual(If(NumberEmployees < 10, '1-9',
+         If(NumberEmployees < 50, '10-49',
+         If(NumberEmployees < 100, '50-99', '100+'))),
+         If(NumberEmployees < 10, 1, If(NumberEmployees < 50, 2, If(NumberEmployees < 100, 3, 4)))) AS [Reseller Size Band],
+    AnnualSales                                                    AS [Reseller Annual Sales],
+    AnnualRevenue                                                  AS [Reseller Annual Revenue],
+    YearOpened                                                     AS [Reseller Year Opened],
+    BankName                                                       AS [Reseller Bank],
+    ApplyMap('Map_Geo_City',    GeographyKey, 'n/a')               AS [Reseller City],
+    ApplyMap('Map_Geo_State',   GeographyKey, 'n/a')               AS [Reseller State],
+    ApplyMap('Map_Geo_Country', GeographyKey, 'n/a')               AS [Reseller Country]
+FROM [$(vPathExtract)Raw_DimReseller.qvd] (qvd);
+
+CALL Qvd.StoreAndDrop('$(vTier)', 'DIM_Reseller', '$(vPathTransform)');
+
+///$tab FACT Sales
+/*
+  Internet & Reseller sales (order-line grain).
+    * Transaction-currency amount via daily FX composite-key map
+    * Fulfilment metrics (days to ship, late flag)
+    * Order-level enrichment (sequence, new vs returning, cohort, value band)
+*/
+
+// Order-value bands for IntervalMatch (closed intervals)
+tmp_OrderValueBandsSrc:
+LOAD * INLINE [
+BandFrom, BandTo, BandLabel, BandSort
+0, 99.9999, < $100, 1
+100, 499.9999, $100 - $499, 2
+500, 1999.9999, $500 - $1.9K, 3
+2000, 9999.9999, $2K - $9.9K, 4
+10000, 49999.9999, $10K - $49.9K, 5
+50000, 99999999, $50K +, 6
+];
+
+tmp_OrderValueBands:
+LOAD BandFrom, BandTo, Dual(BandLabel, BandSort) AS [Order Value Band]
+RESIDENT tmp_OrderValueBandsSrc;
+DROP TABLE tmp_OrderValueBandsSrc;
+
+// -----------------------------------------------------------------------------
+// Transform.EnrichOrders(pFact, pEntityKey)
+//   adds order-level attributes to an order-line fact
+// -----------------------------------------------------------------------------
+SUB Transform.EnrichOrders(pFact, pEntityKey)
+
+    tmp_Orders:
+    LOAD
+        [Sales Order Number],
+        [$(pEntityKey)]                   AS Entity,
+        Min([Order Date])                 AS OrderDate,
+        Round(Sum([Sales Amount]), 0.01) AS OrderValue
+    RESIDENT [$(pFact)]
+    GROUP BY [Sales Order Number], [$(pEntityKey)];
+
+    tmp_OrderSeq:
+    NoConcatenate
+    LOAD
+        [Sales Order Number],
+        Entity,
+        OrderDate,
+        OrderValue,
+        If(Entity = Previous(Entity), Peek('OrderSeq') + 1, 1) AS OrderSeq
+    RESIDENT tmp_Orders
+    ORDER BY Entity, OrderDate, [Sales Order Number];
+    DROP TABLE tmp_Orders;
+
+    LEFT JOIN (tmp_OrderSeq)
+    LOAD Entity, Min(OrderDate) AS FirstOrderDate
+    RESIDENT tmp_OrderSeq
+    GROUP BY Entity;
+
+    // IntervalMatch: order value -> band
+    tmp_OVMatch:
+    IntervalMatch(OrderValue)
+    LOAD BandFrom, BandTo RESIDENT tmp_OrderValueBands;
+
+    LEFT JOIN (tmp_OVMatch)
+    LOAD BandFrom, BandTo, [Order Value Band] RESIDENT tmp_OrderValueBands;
+
+    LEFT JOIN (tmp_OrderSeq)
+    LOAD DISTINCT OrderValue, [Order Value Band] RESIDENT tmp_OVMatch;
+    DROP TABLE tmp_OVMatch;
+
+    LEFT JOIN ([$(pFact)])
+    LOAD
+        [Sales Order Number],
+        OrderSeq                                                     AS [Order Sequence],
+        If(OrderSeq = 1, 'New', 'Returning')                         AS [New vs Returning],
+        [Order Value Band],
+        Date(MonthStart(FirstOrderDate), 'YYYY-MMM')                 AS [Cohort Month],
+        Year(FirstOrderDate)                                         AS [Cohort Year],
+        (Year(OrderDate) * 12 + Month(OrderDate))
+          - (Year(FirstOrderDate) * 12 + Month(FirstOrderDate))      AS [Months Since First Order]
+    RESIDENT tmp_OrderSeq;
+
+    DROP TABLE tmp_OrderSeq;
+END SUB
+
+// ---- Internet sales -------------------------------------------------------------
+CALL Log.Start;
+
+FACT_InternetSales:
+LOAD
+    'IS|' & RecNo()                                          AS %FactKey,
+    'Internet Sales'                                         AS FactType,
+    'Internet'                                               AS [Sales Channel],
+    OrderDate                                                AS _TxnDate,
+    ProductKey                                               AS %ProductKey,
+    CustomerKey                                              AS %CustomerKey,
+    PromotionKey                                             AS %PromotionKey,
+    CurrencyKey                                              AS %CurrencyKey,
+    SalesTerritoryKey                                        AS %SalesTerritoryKey,
+    SalesOrderNumber & '|' & SalesOrderLineNumber            AS %SalesLineKey,
+    SalesOrderNumber                                         AS [Sales Order Number],
+    SalesOrderLineNumber                                     AS [Sales Order Line],
+    Date(OrderDate)                                          AS [Order Date],
+    Date(DueDate)                                            AS [Due Date],
+    Date(ShipDate)                                           AS [Ship Date],
+    OrderQuantity                                            AS [Order Quantity],
+    UnitPrice                                                AS [Unit Price],
+    ExtendedAmount                                           AS [Gross Sales Amount],
+    DiscountAmount                                           AS [Discount Amount],
+    TotalProductCost                                         AS [Product Cost],
+    SalesAmount                                              AS [Sales Amount],
+    SalesAmount - TotalProductCost                           AS [Gross Profit],
+    TaxAmt                                                   AS [Tax Amount],
+    Freight                                                  AS [Freight Amount],
+    SalesAmount / ApplyMap('Map_FX_Daily', CurrencyKey & '|' & OrderDateKey, 1) AS [Sales Amount (Txn Currency)],
+    ShipDate - OrderDate                                     AS [Days To Ship],
+    If(ShipDate > DueDate, 1, 0)                             AS [Late Shipment Flag],
+    1                                                        AS [Order Line Count]
+FROM [$(vPathExtract)Raw_FactInternetSales.qvd] (qvd);
+
+CALL Transform.EnrichOrders('FACT_InternetSales', '%CustomerKey');
+CALL Log.Table('$(vTier)', 'Build', 'FACT_InternetSales');
+
+// ---- Customer analytics (needs internet sales in memory) ------------------------------
+/*
+  RFM  : Recency = days since last order (vs data anchor), Frequency = #orders,
+         Monetary = lifetime sales.  R & M scored by quintile (Fractile),
+         F by business thresholds (distribution is too discrete for quintiles).
+*/
+CALL Log.Start;
+
+tmp_CustAgg:
+LOAD
+    *,
+    $(vAnchorDate) - LastOrder                               AS Recency
+;
+LOAD
+    %CustomerKey,
+    Max([Order Date])                                        AS LastOrder,
+    Count(DISTINCT [Sales Order Number])                     AS Frequency,
+    Sum([Sales Amount])                                      AS Monetary
+RESIDENT FACT_InternetSales
+GROUP BY %CustomerKey;
+
+tmp_RFMThresholds:
+LOAD
+    Fractile(Recency, 0.2)  AS R20, Fractile(Recency, 0.4)  AS R40,
+    Fractile(Recency, 0.6)  AS R60, Fractile(Recency, 0.8)  AS R80,
+    Fractile(Monetary, 0.2) AS M20, Fractile(Monetary, 0.4) AS M40,
+    Fractile(Monetary, 0.6) AS M60, Fractile(Monetary, 0.8) AS M80
+RESIDENT tmp_CustAgg;
+
+FOR EACH vQ IN 'R20', 'R40', 'R60', 'R80', 'M20', 'M40', 'M60', 'M80'
+    LET v$(vQ) = Peek('$(vQ)', 0, 'tmp_RFMThresholds');
+NEXT vQ
+DROP TABLE tmp_RFMThresholds;
+
+tmp_CustRFM:
+LOAD
+    %CustomerKey,
+    Recency                                                  AS [Days Since Last Order],
+    Frequency                                                AS [Lifetime Orders],
+    Monetary                                                 AS [Lifetime Value],
+    RScore                                                   AS [R Score],
+    FScore                                                   AS [F Score],
+    MScore                                                   AS [M Score],
+    RScore & FScore & MScore                                 AS [RFM Cell],
+    Pick(SegIdx, 'Champions', 'Loyal Customers', 'New Customers', 'Potential Loyalists',
+                 'At Risk', 'Lost', 'Hibernating', 'Need Attention') AS tmpSegName,
+    SegIdx
+;
+LOAD
+    *,
+    If(RScore >= 4 AND FScore >= 4, 1,
+    If(RScore >= 3 AND FScore >= 3, 2,
+    If(RScore >= 4 AND FScore = 1,  3,
+    If(RScore >= 4,                 4,
+    If(RScore <= 2 AND FScore >= 3, 5,
+    If(RScore = 1  AND FScore = 1,  6,
+    If(RScore <= 2,                 7, 8)))))))              AS SegIdx
+;
+LOAD
+    %CustomerKey, Recency, Frequency, Monetary,
+    If(Recency <= $(vR20), 5, If(Recency <= $(vR40), 4, If(Recency <= $(vR60), 3, If(Recency <= $(vR80), 2, 1)))) AS RScore,
+    If(Frequency >= 6, 5, If(Frequency >= 4, 4, If(Frequency = 3, 3, If(Frequency = 2, 2, 1))))                    AS FScore,
+    If(Monetary  >= $(vM80), 5, If(Monetary >= $(vM60), 4, If(Monetary >= $(vM40), 3, If(Monetary >= $(vM20), 2, 1)))) AS MScore
+RESIDENT tmp_CustAgg;
+DROP TABLE tmp_CustAgg;
+
+// Income bands (IntervalMatch on yearly income)
+tmp_IncomeBandsSrc:
+LOAD * INLINE [
+IncFrom, IncTo, IncLabel, IncSort
+0, 29999, < 30K, 1
+30000, 59999, 30K - 59K, 2
+60000, 89999, 60K - 89K, 3
+90000, 129999, 90K - 129K, 4
+130000, 99999999, 130K +, 5
+];
+
+DIM_Customer:
+LOAD
+    *,
+    Dual(If([Customer Age] < 40, '< 40',
+         If([Customer Age] < 50, '40-49',
+         If([Customer Age] < 60, '50-59',
+         If([Customer Age] < 70, '60-69', '70+')))),
+         If([Customer Age] < 40, 1,
+         If([Customer Age] < 50, 2,
+         If([Customer Age] < 60, 3,
+         If([Customer Age] < 70, 4, 5)))))                        AS [Customer Age Band]
+;
+LOAD
+    CustomerKey                                                   AS %CustomerKey,
+    CustomerAlternateKey                                          AS [Customer ID],
+    FirstName & ' ' & LastName                                    AS [Customer],
+    If(Gender = 'M', 'Male', 'Female')                            AS [Customer Gender],
+    If(MaritalStatus = 'M', 'Married', 'Single')                  AS [Marital Status],
+    YearlyIncome                                                  AS [Yearly Income],
+    TotalChildren                                                 AS [Total Children],
+    NumberChildrenAtHome                                          AS [Children At Home],
+    EnglishEducation                                              AS [Education],
+    EnglishOccupation                                             AS [Occupation],
+    If(HouseOwnerFlag = '1', 'Home Owner', 'Renter')              AS [Home Ownership],
+    NumberCarsOwned                                               AS [Cars Owned],
+    CommuteDistance                                               AS [Commute Distance],
+    Date(DateFirstPurchase)                                       AS [Customer Since],
+    Age($(vAnchorDate), BirthDate)                                AS [Customer Age],
+    ApplyMap('Map_Geo_City',    GeographyKey, 'n/a')              AS [Customer City],
+    ApplyMap('Map_Geo_State',   GeographyKey, 'n/a')              AS [Customer State],
+    ApplyMap('Map_Geo_Country', GeographyKey, 'n/a')              AS [Customer Country],
+    ApplyMap('Map_Geo_Postal',  GeographyKey, 'n/a')              AS [Customer Postal Code]
+FROM [$(vPathExtract)Raw_DimCustomer.qvd] (qvd);
+
+tmp_IncomeMatch:
+IntervalMatch([Yearly Income])
+LOAD IncFrom, IncTo RESIDENT tmp_IncomeBandsSrc;
+
+LEFT JOIN (tmp_IncomeMatch)
+LOAD IncFrom, IncTo, Dual(IncLabel, IncSort) AS [Income Band] RESIDENT tmp_IncomeBandsSrc;
+
+LEFT JOIN (DIM_Customer)
+LOAD DISTINCT [Yearly Income], [Income Band] RESIDENT tmp_IncomeMatch;
+DROP TABLES tmp_IncomeMatch, tmp_IncomeBandsSrc;
+
+LEFT JOIN (DIM_Customer)
+LOAD
+    %CustomerKey,
+    [Days Since Last Order], [Lifetime Orders], [Lifetime Value],
+    [R Score], [F Score], [M Score], [RFM Cell],
+    Dual(tmpSegName, SegIdx)                                      AS [RFM Segment]
+RESIDENT tmp_CustRFM;
+DROP TABLE tmp_CustRFM;
+
+CALL Qvd.StoreAndDrop('$(vTier)', 'DIM_Customer', '$(vPathTransform)');
+CALL Log.Start;
+CALL Qvd.StoreAndDrop('$(vTier)', 'FACT_InternetSales', '$(vPathTransform)');
+
+// ---- Reseller sales ------------------------------------------------------------------
+CALL Log.Start;
+
+FACT_ResellerSales:
+LOAD
+    'RS|' & RecNo()                                          AS %FactKey,
+    'Reseller Sales'                                         AS FactType,
+    'Reseller'                                               AS [Sales Channel],
+    OrderDate                                                AS _TxnDate,
+    ProductKey                                               AS %ProductKey,
+    ResellerKey                                              AS %ResellerKey,
+    EmployeeKey                                              AS %EmployeeKey,
+    PromotionKey                                             AS %PromotionKey,
+    CurrencyKey                                              AS %CurrencyKey,
+    SalesTerritoryKey                                        AS %SalesTerritoryKey,
+    SalesOrderNumber                                         AS [Sales Order Number],
+    SalesOrderLineNumber                                     AS [Sales Order Line],
+    Date(OrderDate)                                          AS [Order Date],
+    Date(DueDate)                                            AS [Due Date],
+    Date(ShipDate)                                           AS [Ship Date],
+    OrderQuantity                                            AS [Order Quantity],
+    UnitPrice                                                AS [Unit Price],
+    ExtendedAmount                                           AS [Gross Sales Amount],
+    DiscountAmount                                           AS [Discount Amount],
+    TotalProductCost                                         AS [Product Cost],
+    SalesAmount                                              AS [Sales Amount],
+    SalesAmount - TotalProductCost                           AS [Gross Profit],
+    TaxAmt                                                   AS [Tax Amount],
+    Freight                                                  AS [Freight Amount],
+    SalesAmount / ApplyMap('Map_FX_Daily', CurrencyKey & '|' & OrderDateKey, 1) AS [Sales Amount (Txn Currency)],
+    ShipDate - OrderDate                                     AS [Days To Ship],
+    If(ShipDate > DueDate, 1, 0)                             AS [Late Shipment Flag],
+    1                                                        AS [Order Line Count]
+FROM [$(vPathExtract)Raw_FactResellerSales.qvd] (qvd);
+
+CALL Transform.EnrichOrders('FACT_ResellerSales', '%ResellerKey');
+DROP TABLE tmp_OrderValueBands;
+CALL Qvd.StoreAndDrop('$(vTier)', 'FACT_ResellerSales', '$(vPathTransform)');
+
+///$tab FACT Other
+// ---- Sales quota (employee x quarter) -----------------------------------------------------
+CALL Log.Start;
+FACT_SalesQuota:
+LOAD
+    'SQ|' & RecNo()                                          AS %FactKey,
+    'Sales Quota'                                            AS FactType,
+    Date                                                     AS _TxnDate,
+    EmployeeKey                                              AS %EmployeeKey,
+    SalesAmountQuota                                         AS [Sales Quota Amount]
+FROM [$(vPathExtract)Raw_FactSalesQuota.qvd] (qvd);
+CALL Qvd.StoreAndDrop('$(vTier)', 'FACT_SalesQuota', '$(vPathTransform)');
+
+// ---- Inventory: daily movements -> month-end snapshot (semi-additive) --------------------
+CALL Log.Start;
+tmp_InvDaily:
+LOAD
+    ProductKey,
+    MovementDate,
+    Date(Floor(MonthEnd(MovementDate)))                      AS SnapshotDate,
+    UnitCost,
+    UnitsIn,
+    UnitsOut,
+    UnitsBalance
+FROM [$(vPathExtract)Raw_FactProductInventory.qvd] (qvd);
+
+FACT_Inventory:
+LOAD
+    *,
+    'INV|' & RowNo()                                         AS %FactKey,
+    'Inventory'                                              AS FactType,
+    [Units On Hand] * [Unit Cost]                            AS [Inventory Value]
+;
+LOAD
+    SnapshotDate                                             AS _TxnDate,
+    ProductKey                                               AS %ProductKey,
+    Sum(UnitsIn)                                             AS [Units In],
+    Sum(UnitsOut)                                            AS [Units Out],
+    FirstSortedValue(UnitsBalance, -MovementDate)            AS [Units On Hand],
+    FirstSortedValue(UnitCost,     -MovementDate)            AS [Unit Cost],
+    Count(MovementDate)                                      AS [Inventory Days]
+RESIDENT tmp_InvDaily
+GROUP BY SnapshotDate, ProductKey;
+DROP TABLE tmp_InvDaily;
+CALL Qvd.StoreAndDrop('$(vTier)', 'FACT_Inventory', '$(vPathTransform)');
+
+// ---- Finance (GL): local currency -> USD (monthly FX) -> consolidated (ownership) --------
+CALL Log.Start;
+FACT_Finance:
+LOAD
+    'FIN|' & RecNo()                                         AS %FactKey,
+    'Finance'                                                AS FactType,
+    Date                                                     AS _TxnDate,
+    OrganizationKey                                          AS %OrganizationKey,
+    DepartmentGroupKey                                       AS %DepartmentGroupKey,
+    ScenarioKey                                              AS %ScenarioKey,
+    AccountKey                                               AS %AccountKey,
+    ApplyMap('Map_Org_Currency', OrganizationKey, 100)       AS %CurrencyKey,
+    Amount                                                   AS [Finance Amount (Local)],
+    Amount * ApplyMap('Map_FX_Monthly',
+        ApplyMap('Map_Org_Currency', OrganizationKey, 100) & '|' & (Year(Date) * 100 + Month(Date)), 1)
+                                                             AS [Finance Amount],
+    Amount * ApplyMap('Map_FX_Monthly',
+        ApplyMap('Map_Org_Currency', OrganizationKey, 100) & '|' & (Year(Date) * 100 + Month(Date)), 1)
+           * ApplyMap('Map_Org_EffOwnership', OrganizationKey, 1)
+                                                             AS [Finance Amount (Consolidated)]
+FROM [$(vPathExtract)Raw_FactFinance.qvd] (qvd);
+CALL Qvd.StoreAndDrop('$(vTier)', 'FACT_Finance', '$(vPathTransform)');
+
+// ---- Call centre (date x shift) ------------------------------------------------------------
+CALL Log.Start;
+FACT_CallCenter:
+LOAD
+    'CC|' & RecNo()                                          AS %FactKey,
+    'Call Center'                                            AS FactType,
+    Date                                                     AS _TxnDate,
+    Capitalize(WageType)                                     AS [CC Wage Type],
+    Dual(Shift, Match(Shift, 'AM', 'PM1', 'PM2', 'midnight')) AS [CC Shift],
+    LevelOneOperators                                        AS [CC Level 1 Operators],
+    LevelTwoOperators                                        AS [CC Level 2 Operators],
+    TotalOperators                                           AS [CC Operators],
+    Calls                                                    AS [CC Calls],
+    AutomaticResponses                                       AS [CC Automatic Responses],
+    Orders                                                   AS [CC Orders],
+    IssuesRaised                                             AS [CC Issues Raised],
+    AverageTimePerIssue                                      AS [CC Avg Minutes Per Issue],
+    ServiceGrade                                             AS [CC Service Grade]
+FROM [$(vPathExtract)Raw_FactCallCenter.qvd] (qvd);
+CALL Qvd.StoreAndDrop('$(vTier)', 'FACT_CallCenter', '$(vPathTransform)');
+
+// ---- Customer survey (sub-category grain -> placeholder product) --------------------------
+CALL Log.Start;
+FACT_Survey:
+LOAD
+    'SR|' & RecNo()                                          AS %FactKey,
+    'Survey'                                                 AS FactType,
+    Date                                                     AS _TxnDate,
+    CustomerKey                                              AS %CustomerKey,
+    100000 + ProductSubcategoryKey                           AS %ProductKey,
+    1                                                        AS [Survey Responses]
+FROM [$(vPathExtract)Raw_FactSurveyResponse.qvd] (qvd);
+CALL Qvd.StoreAndDrop('$(vTier)', 'FACT_Survey', '$(vPathTransform)');
+
+// ---- FX rates (currency x day) ---------------------------------------------------------------
+CALL Log.Start;
+FACT_FXRate:
+LOAD
+    'FX|' & RecNo()                                          AS %FactKey,
+    'FX Rate'                                                AS FactType,
+    Date                                                     AS _TxnDate,
+    CurrencyKey                                              AS %CurrencyKey,
+    AverageRate                                              AS [FX Average Rate],
+    EndOfDayRate                                             AS [FX End Of Day Rate]
+FROM [$(vPathExtract)Raw_FactCurrencyRate.qvd] (qvd);
+CALL Qvd.StoreAndDrop('$(vTier)', 'FACT_FXRate', '$(vPathTransform)');
+
+///$tab Exit
+STORE [_ReloadLog] INTO [$(vPathTransform)_ReloadLog_Transform.qvd] (qvd);
+LET vQ = ; LET vR20 = ; LET vR40 = ; LET vR60 = ; LET vR80 = ;
+LET vM20 = ; LET vM40 = ; LET vM60 = ; LET vM80 = ;
+LET vElapsed = Round((Now(1) - $(vReloadStart)) * 86400);
+TRACE >>> Transform tier completed in $(vElapsed) s;

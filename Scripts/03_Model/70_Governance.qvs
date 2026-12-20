@@ -1,0 +1,41 @@
+///$tab Governance & Lineage
+/*
+  * Reload lineage of all three tiers in one data island (_ReloadLog)
+  * Field comments + tags from Config/DataDictionary.txt (shown in the
+    data model viewer and the asset panel)
+  * Table comments
+*/
+FOR EACH vLogQvd IN '$(vPathExtract)_ReloadLog_Extract.qvd', '$(vPathTransform)_ReloadLog_Transform.qvd'
+    CALL Qvd.Exists('$(vLogQvd)');
+    IF $(vQvdExists) THEN
+        Concatenate([_ReloadLog])
+        LOAD * FROM [$(vLogQvd)] (qvd);
+    ENDIF
+NEXT vLogQvd
+LET vLogQvd = ;
+
+tmp_DataDictionary:
+LOAD
+    Field,
+    Comment,
+    Tags
+FROM [$(vPathConfig)DataDictionary.txt]
+(txt, utf8, embedded labels, delimiter is '|', no quotes);
+
+Map_FieldComment:
+MAPPING LOAD Field, Comment RESIDENT tmp_DataDictionary;
+Map_FieldTag:
+MAPPING LOAD Field, Tags RESIDENT tmp_DataDictionary WHERE Len(Tags) > 0;
+DROP TABLE tmp_DataDictionary;
+
+COMMENT FIELDS USING Map_FieldComment;
+TAG FIELDS USING Map_FieldTag;
+
+COMMENT TABLE Fact               WITH 'Concatenated link fact - 8 business processes, discriminated by FactType';
+COMMENT TABLE DateBridge         WITH 'Canonical date bridge: one row per fact row and date role (Transaction / Ship / Due)';
+COMMENT TABLE MasterCalendar     WITH 'Gregorian + fiscal (Jul-Jun) calendar with anchor-based relative flags';
+COMMENT TABLE AsOfCalendar       WITH 'As-of table for rolling 12 / prior rolling 12 analysis';
+COMMENT TABLE BRG_AccountRollup  WITH 'Leaf account -> every ancestor, with signed roll-up (unary operators)';
+COMMENT TABLE BRG_EmployeeRollup WITH 'Employee -> every manager above (team roll-up)';
+COMMENT TABLE BRG_SalesReason    WITH 'Many-to-many bridge: internet order line -> sales reasons';
+COMMENT TABLE [_ReloadLog]       WITH 'Reload lineage of Extract / Transform / Model tiers';

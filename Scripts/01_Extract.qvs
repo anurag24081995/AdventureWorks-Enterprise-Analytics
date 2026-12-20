@@ -1,0 +1,112 @@
+///$tab Extract
+/*
+===============================================================================
+  TIER 1 - EXTRACT    (app: AW_01_Extract)
+-------------------------------------------------------------------------------
+  Meta-data driven: one generic loop builds a typed LOAD statement for every
+  source table from Config/SourceSchema.txt (parsed from the vendor DDL).
+    * no hard-coded field lists - add a table by adding rows to the schema file
+    * BLOB columns (Keep = 0) are skipped
+    * SQL types -> Qlik types (dates become true dual dates, '' becomes NULL)
+    * INCREMENTAL mode: insert/update by max date + NOT Exists(PK) for the
+      high-volume transaction tables listed in [tmp_IncrementalControl]
+  Output: Data/1_Extract/Raw_<Table>.qvd
+===============================================================================
+*/
+
+tmp_Schema:
+LOAD
+    Table,
+    Position,
+    FieldName,
+    SqlType,
+    Keep
+FROM [$(vPathConfig)SourceSchema.txt]
+(txt, utf8, embedded labels, delimiter is '|', no quotes)
+WHERE Keep = 1;
+
+// Typed field expression per column, built as text once
+tmp_FieldExpr:
+LOAD
+    Table,
+    Position,
+    If(Match(SqlType, 'date', 'datetime', 'datetime2', 'smalldatetime'),
+        'If(Len(@' & Position & ') > 0, Date(Date#(Left(@' & Position & ', 10), ''YYYY-MM-DD'')))',
+    If(Match(SqlType, 'int', 'smallint', 'tinyint', 'bigint', 'bit', 'money', 'float', 'decimal', 'numeric', 'real'),
+        'If(Len(@' & Position & ') > 0, Num#(@' & Position & '))',
+        'If(Len(@' & Position & ') > 0, Text(@' & Position & '))'
+    )) & ' AS [' & FieldName & ']'          AS FieldExpr
+RESIDENT tmp_Schema;
+
+tmp_TableFieldList:
+LOAD
+    Table                                   AS ExtractTable,
+    Concat(FieldExpr, ',' & Chr(10) & '    ', Position) AS ExtractFieldList
+RESIDENT tmp_FieldExpr
+GROUP BY Table;
+
+DROP TABLES tmp_Schema, tmp_FieldExpr;
+
+// Incremental control: table | date field driving the delta | primary key expression
+// (INLINE enclosed in double quotes because the PK expressions contain brackets)
+tmp_IncrementalControl:
+LOAD * INLINE "
+IncTable|IncDateField|IncPKExpr
+FactInternetSales|OrderDate|[SalesOrderNumber] & '-' & [SalesOrderLineNumber]
+FactResellerSales|OrderDate|[SalesOrderNumber] & '-' & [SalesOrderLineNumber]
+" (delimiter is '|', no quotes);
+
+///$tab Extract Loop
+FOR vTblIdx = 0 TO NoOfRows('tmp_TableFieldList') - 1
+
+    LET vTable     = Peek('ExtractTable',     $(vTblIdx), 'tmp_TableFieldList');
+    LET vFieldList = Peek('ExtractFieldList', $(vTblIdx), 'tmp_TableFieldList');
+    LET vQvd       = '$(vPathExtract)Raw_$(vTable).qvd';
+    LET vIncRow    = FieldIndex('IncTable', '$(vTable)');      // 0 = not incremental
+    CALL Qvd.Exists('$(vQvd)');
+    CALL Log.Start;
+
+    IF '$(vExtractMode)' = 'INCREMENTAL' AND $(vIncRow) > 0 AND $(vQvdExists) THEN
+
+        LET vIncDate = Peek('IncDateField', $(vIncRow) - 1, 'tmp_IncrementalControl');
+        LET vIncPK   = Peek('IncPKExpr',    $(vIncRow) - 1, 'tmp_IncrementalControl');
+
+        tmp_MaxDate:
+        LOAD Max([$(vIncDate)]) AS MaxDate FROM [$(vQvd)] (qvd);
+        LET vMaxDate = Num(Peek('MaxDate', 0, 'tmp_MaxDate'));
+        DROP TABLE tmp_MaxDate;
+
+        // 1) delta (re-read last day to catch late arriving rows)
+        [Raw_$(vTable)]:
+        LOAD *, $(vIncPK) AS [_PK]
+        WHERE [$(vIncDate)] >= $(vMaxDate);
+        LOAD
+            $(vFieldList)
+        FROM [$(vPathSource)$(vTable).csv]
+        (txt, utf8, no labels, delimiter is '|', no quotes);
+
+        // 2) history not superseded by the delta
+        Concatenate([Raw_$(vTable)])
+        LOAD * FROM [$(vQvd)] (qvd)
+        WHERE NOT Exists([_PK], $(vIncPK));
+
+        DROP FIELD [_PK] FROM [Raw_$(vTable)];
+
+    ELSE
+
+        [Raw_$(vTable)]:
+        LOAD
+            $(vFieldList)
+        FROM [$(vPathSource)$(vTable).csv]
+        (txt, utf8, no labels, delimiter is '|', no quotes);
+
+    ENDIF
+
+    CALL Qvd.StoreAndDrop('Extract', 'Raw_$(vTable)', '$(vPathExtract)');
+
+NEXT vTblIdx
+
+DROP TABLES tmp_TableFieldList, tmp_IncrementalControl;
+
+STORE [_ReloadLog] INTO [$(vPathExtract)_ReloadLog_Extract.qvd] (qvd);
+LET vTable = ; LET vFieldList = ; LET vQvd = ; LET vIncRow = ; LET vIncDate = ; LET vIncPK = ; LET vMaxDate = ; LET vTblIdx = ;

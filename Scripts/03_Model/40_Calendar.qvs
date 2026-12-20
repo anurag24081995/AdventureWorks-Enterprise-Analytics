@@ -1,0 +1,89 @@
+///$tab Master Calendar
+/*
+  Gregorian + fiscal (Jul-Jun) calendar over the full fact date range,
+  generated with the FieldValue() technique (reads the symbol table, not the
+  fact rows).  Relative-period flags are anchored on $(vAnchorDate).
+*/
+CALL Log.Start;
+
+tmp_CalRange:
+LOAD
+    Min(FieldValue('%DateKey', RecNo()))  AS MinDate,
+    Max(FieldValue('%DateKey', RecNo()))  AS MaxDate
+AUTOGENERATE FieldValueCount('%DateKey');
+
+LET vCalMin = Floor(YearStart(Peek('MinDate', 0, 'tmp_CalRange')));
+LET vCalMax = Floor(YearEnd(Peek('MaxDate', 0, 'tmp_CalRange')));
+DROP TABLE tmp_CalRange;
+
+MasterCalendar:
+LOAD
+    %DateKey,
+    Date(%DateKey)                                                          AS [Date],
+    Year(%DateKey)                                                          AS [Year],
+    Dual('Q' & Ceil(Month(%DateKey) / 3), Ceil(Month(%DateKey) / 3))        AS [Quarter],
+    Month(%DateKey)                                                         AS [Month],
+    Dual(Year(%DateKey) & '-Q' & Ceil(Month(%DateKey) / 3),
+         Year(%DateKey) * 10 + Ceil(Month(%DateKey) / 3))                   AS [Year-Quarter],
+    Date(MonthStart(%DateKey), 'YYYY-MMM')                                  AS [Year-Month],
+    Year(%DateKey) * 12 + Month(%DateKey) - 1                               AS MonthSeq,
+    Week(%DateKey)                                                          AS [Week],
+    Dual(WeekYear(%DateKey) & '-W' & Num(Week(%DateKey), '00'),
+         WeekYear(%DateKey) * 100 + Week(%DateKey))                         AS [Year-Week],
+    WeekDay(%DateKey)                                                       AS [Weekday],
+    Day(%DateKey)                                                           AS [Day],
+    If(WeekDay(%DateKey) >= 5, 'Weekend', 'Weekday')                        AS [Day Type],
+
+    // ---- fiscal (named by the calendar year in which it ends) ----
+    Dual('FY' & Year(AddMonths(%DateKey, 13 - $(vFiscalYearStartMonth))),
+         Year(AddMonths(%DateKey, 13 - $(vFiscalYearStartMonth))))          AS [Fiscal Year],
+    Dual('FQ' & Ceil((Mod(Month(%DateKey) - $(vFiscalYearStartMonth) + 12, 12) + 1) / 3),
+         Ceil((Mod(Month(%DateKey) - $(vFiscalYearStartMonth) + 12, 12) + 1) / 3)) AS [Fiscal Quarter],
+    Dual('FY' & Year(AddMonths(%DateKey, 13 - $(vFiscalYearStartMonth))) & '-FQ'
+              & Ceil((Mod(Month(%DateKey) - $(vFiscalYearStartMonth) + 12, 12) + 1) / 3),
+         Year(AddMonths(%DateKey, 13 - $(vFiscalYearStartMonth))) * 10
+              + Ceil((Mod(Month(%DateKey) - $(vFiscalYearStartMonth) + 12, 12) + 1) / 3)) AS [Fiscal Year-Quarter],
+    Mod(Month(%DateKey) - $(vFiscalYearStartMonth) + 12, 12) + 1            AS [Fiscal Month No],
+
+    // ---- relative-period flags (hidden, used by set analysis) ----
+    -InYearToDate(%DateKey, $(vAnchorDate), 0)                              AS [%CYTD],
+    -InYearToDate(%DateKey, $(vAnchorDate), -1)                             AS [%PYTD],
+    -InYearToDate(%DateKey, $(vAnchorDate), 0, $(vFiscalYearStartMonth))    AS [%FYTD],
+    -InYearToDate(%DateKey, $(vAnchorDate), -1, $(vFiscalYearStartMonth))   AS [%PFYTD],
+    If(%DateKey >  AddMonths($(vAnchorDate), -12) AND %DateKey <= $(vAnchorDate), 1, 0) AS [%R12],
+    If(%DateKey >  AddMonths($(vAnchorDate), -24) AND %DateKey <= AddMonths($(vAnchorDate), -12), 1, 0) AS [%PR12],
+    If(%DateKey <= $(vAnchorDate), 1, 0)                                    AS [%UpToAnchor],
+    (Year($(vAnchorDate)) * 12 + Month($(vAnchorDate)))
+        - (Year(%DateKey) * 12 + Month(%DateKey))                           AS [Months Ago]
+;
+LOAD
+    $(vCalMin) + IterNo() - 1                                               AS %DateKey
+AUTOGENERATE 1
+WHILE $(vCalMin) + IterNo() - 1 <= $(vCalMax);
+
+CALL Log.Table('$(vTier)', 'Build', 'MasterCalendar');
+
+///$tab As-Of Calendar
+/*
+  As-Of table: every month is linked to itself and the 23 months before it.
+  Select / chart by [As-Of Month] and filter [As-Of Months Ago] to get true
+  rolling-12 (and prior rolling-12) trends with a single expression.
+*/
+CALL Log.Start;
+
+tmp_AsOf:
+LOAD DISTINCT MonthSeq AS AsOfSeq RESIDENT MasterCalendar;
+JOIN (tmp_AsOf)
+LOAD DISTINCT MonthSeq AS RefSeq  RESIDENT MasterCalendar;      // cartesian
+
+AsOfCalendar:
+LOAD
+    RefSeq                                                                  AS MonthSeq,
+    Date(MakeDate(Div(AsOfSeq, 12), Mod(AsOfSeq, 12) + 1), 'YYYY-MMM')      AS [As-Of Month],
+    AsOfSeq - RefSeq                                                        AS [As-Of Months Ago]
+RESIDENT tmp_AsOf
+WHERE AsOfSeq - RefSeq >= 0 AND AsOfSeq - RefSeq <= 23;
+
+DROP TABLE tmp_AsOf;
+CALL Log.Table('$(vTier)', 'Build', 'AsOfCalendar');
+LET vCalMin = ; LET vCalMax = ;

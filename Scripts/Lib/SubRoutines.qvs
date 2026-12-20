@@ -1,0 +1,86 @@
+///$tab SubRoutines
+/*
+===============================================================================
+  Reusable subroutine library  (namespaced  Log.* / Qvd.* / Util.*)
+===============================================================================
+*/
+
+// -----------------------------------------------------------------------------
+// Log.Start  - start a step timer
+// -----------------------------------------------------------------------------
+SUB Log.Start
+    LET vLogTimer = Num(Now(1), '0.0000000000', '.', '');
+END SUB
+
+// -----------------------------------------------------------------------------
+// Log.Table  - append one lineage row (tier, step, table, rows, fields, seconds)
+//              into the in-memory data island [_ReloadLog]
+// -----------------------------------------------------------------------------
+SUB Log.Table(pTier, pStep, pTable)
+    LET _rows   = Alt(NoOfRows('$(pTable)'), 0);
+    LET _fields = Alt(NoOfFields('$(pTable)'), 0);
+    LET _secs   = Round((Now(1) - $(vLogTimer)) * 86400, 0.01);
+    LET _target = If(IsNull(TableNumber('_ReloadLog')), '[_ReloadLog]:', 'Concatenate([_ReloadLog])');
+
+    $(_target)
+    LOAD
+        '$(pTier)'                      AS [Log Tier],
+        '$(pStep)'                      AS [Log Step],
+        '$(pTable)'                     AS [Log Table],
+        $(_rows)                        AS [Log Rows],
+        $(_fields)                      AS [Log Fields],
+        $(_secs)                        AS [Log Seconds],
+        Timestamp(Now(1))               AS [Log Timestamp]
+    AUTOGENERATE 1;
+
+    TRACE >>> [$(pTier)] $(pStep): $(pTable) = $(_rows) rows / $(_fields) fields ($(_secs)s);
+    LET vLogTimer = Num(Now(1), '0.0000000000', '.', '');
+    LET _rows = ; LET _fields = ; LET _secs = ; LET _target = ;
+END SUB
+
+// -----------------------------------------------------------------------------
+// Qvd.StoreAndDrop - log, persist and release a table
+// -----------------------------------------------------------------------------
+SUB Qvd.StoreAndDrop(pTier, pTable, pFolder)
+    CALL Log.Table('$(pTier)', 'Store', '$(pTable)');
+    STORE [$(pTable)] INTO [$(pFolder)$(pTable).qvd] (qvd);
+    DROP TABLE [$(pTable)];
+END SUB
+
+// -----------------------------------------------------------------------------
+// Qvd.Exists - returns vQvdExists = -1 / 0
+// -----------------------------------------------------------------------------
+SUB Qvd.Exists(pPath)
+    LET vQvdExists = If(Len(QvdCreateTime('$(pPath)')) > 0, -1, 0);
+END SUB
+
+// -----------------------------------------------------------------------------
+// Util.RenameHierarchyLevels
+//   Hierarchy() emits level fields named <NodeName>1..N. Rename them to
+//   "<NewPrefix> 1..N" so that the UI shows business-friendly level names.
+// -----------------------------------------------------------------------------
+SUB Util.RenameHierarchyLevels(pTable, pNodeField, pNewPrefix)
+    LET _len = Len('$(pNodeField)');
+    FOR _f = NoOfFields('$(pTable)') TO 1 STEP -1
+        LET _fld = FieldName($(_f), '$(pTable)');
+        LET _sfx = Mid('$(_fld)', $(_len) + 1);
+        IF Left('$(_fld)', $(_len)) = '$(pNodeField)' AND Len('$(_sfx)') > 0 AND IsNum('$(_sfx)') THEN
+            RENAME FIELD [$(_fld)] TO [$(pNewPrefix) $(_sfx)];
+        ENDIF
+    NEXT _f
+    LET _len = ; LET _fld = ; LET _sfx = ; LET _f = ;
+END SUB
+
+// -----------------------------------------------------------------------------
+// Util.DropTablesLike - drop every table whose name matches a wildcard mask
+//   (used to clean up "_" prefixed temp tables in one call)
+// -----------------------------------------------------------------------------
+SUB Util.DropTablesLike(pMask)
+    FOR _t = NoOfTables() - 1 TO 0 STEP -1
+        LET _tn = TableName($(_t));
+        IF WildMatch('$(_tn)', '$(pMask)') THEN
+            DROP TABLE [$(_tn)];
+        ENDIF
+    NEXT _t
+    LET _t = ; LET _tn = ;
+END SUB

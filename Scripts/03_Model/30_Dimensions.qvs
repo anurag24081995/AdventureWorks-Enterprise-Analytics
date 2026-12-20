@@ -1,0 +1,14 @@
+///$tab Dimensions
+/*
+  Conformed dimensions & bridges - all optimised QVD loads.
+*/
+FOR EACH vDimQvd IN 'DIM_Product', 'DIM_Customer', 'DIM_Reseller', 'DIM_Employee', 'BRG_EmployeeRollup', 'DIM_Promotion', 'DIM_Currency', 'DIM_SalesTerritory', 'DIM_Organization', 'DIM_DepartmentGroup', 'DIM_Scenario', 'DIM_Account', 'BRG_AccountRollup', 'BRG_SalesReason'
+    CALL Log.Start;
+    [$(vDimQvd)]:
+    LOAD * FROM [$(vPathTransform)$(vDimQvd).qvd] (qvd);
+    CALL Log.Table('$(vTier)', 'Load', '$(vDimQvd)');
+NEXT vDimQvd
+LET vDimQvd = ;
+
+// Integer surrogate keys for the string keys (memory + association speed)
+AUTONUMBER %FactKey, %SalesLineKey;
