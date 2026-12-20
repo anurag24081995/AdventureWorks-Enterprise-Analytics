@@ -1,0 +1,28 @@
+# --- Source data (re-download with Build/00_download_source.py) ---
+Data/0_Source/*.csv
+
+# --- Generated QVD layers (rebuild with Build/01 and Build/02) ---
+Data/1_Extract/*.qvd
+Data/1_Extract/_extract_manifest.json
+Data/2_Transform/*.qvd
+
+# --- Generated scripts / reports ---
+Scripts/_Composed/
+Docs/Build_Report.md
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# --- Qlik / OS / editor noise ---
+*.log
+*.qvf.lock
+Thumbs.db
+.DS_Store
+.vscode/
+.idea/
+
+# Keep the empty data folders in the repo
+!Data/**/.gitkeep
